@@ -36,3 +36,28 @@ test("removes emojis", () => {
   const f = new SpeechFilter();
   assert.equal(f.push("🐹") + f.flush(), "");
 });
+
+test("what a model writes that is not meant to be said stays unsaid", () => {
+  // seen from a small model with thinking off: stage directions, echoed labels, a tool written out
+  assert.equal(
+    toSpeech("The TV's on.\n\n*waits a few seconds*\n\nProbably just the TV.\n\nnot_for_me with remark"),
+    "The TV's on.\n\nProbably just the TV.",
+  );
+  assert.equal(toSpeech('[unknown voice 122f] speaks: "What are you doing"\n\nLet me check.'), "Let me check.");
+  assert.equal(toSpeech('*[unknown voice 3ae3] speaks: "The double cation experience. Must be fun"*\n\nSo.'), "So.");
+  assert.equal(toSpeech('"Anders" speaks: ". I\'m honest you"\n\nHm.'), "Hm.");
+  assert.equal(toSpeech("[System: the voice speaking] text\nOk."), "Ok.");
+  assert.equal(toSpeech("[Anders] — Hey, what's up? Fine."), "Hey, what's up? Fine.");
+  assert.equal(toSpeech("voice_list {}"), "");
+  // ordinary text is untouched: emphasis, a sentence that names a tool, italics in a line
+  assert.equal(toSpeech("I *really* mean it. I could call not_for_me, but no."), "I really mean it. I could call not_for_me, but no.");
+});
+
+test("a line that may be a stage direction is judged whole, also when streamed", () => {
+  const f = new SpeechFilter();
+  let out = f.push("*sighs. Stretches. Yawns");
+  assert.equal(out, ""); // not spoken early: it may end in "*"
+  out += f.push("*\nFine. ");
+  out += f.flush();
+  assert.equal(out.trim(), "Fine.");
+});

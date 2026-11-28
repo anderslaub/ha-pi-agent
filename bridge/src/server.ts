@@ -104,7 +104,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.8.1";
+export const BRIDGE_VERSION = "0.8.3";
 
 export interface Logger {
   info(msg: string): void;
@@ -198,6 +198,11 @@ interface Run {
   gate?: Gate;
   /** pi called not_for_me: what it heard was not said to it (the remark to make, "" for none) */
   notForMe?: string;
+  /**
+   * An unknown voice (maybe the TV): what pi says is held here until it has decided whether that was said to it,
+   * so its thinking aloud before not_for_me is never spoken (see releaseHold)
+   */
+  hold?: string[];
   /** Home Assistant dropped the request before the answer was done (the voice device was interrupted): aborting */
   abandoned?: boolean;
 }
@@ -256,6 +261,25 @@ function assistantText(message: { role?: string; content?: unknown }): string {
     .filter((c: { type?: string }) => c?.type === "text")
     .map((c: { text?: string }) => c.text ?? "")
     .join("");
+}
+
+/** The tool calls in an assistant message, by name */
+function toolCalls(message: { role?: string; content?: unknown }): string[] {
+  if (message?.role !== "assistant" || !Array.isArray(message.content)) return [];
+  return message.content
+    .filter((c: { type?: string }) => c?.type === "toolCall")
+    .map((c: { name?: string }) => String(c.name ?? ""));
+}
+
+/** Tools pi uses while deciding whether an unknown voice talked to it: what it says stays held around them */
+const DECIDING_TOOLS = [...LISTEN_TOOLS, "voice_list"];
+
+/**
+ * pi wrote a "listen" tool as text instead of calling it ("not_for_me", "not_for_me with remark"): a line that is
+ * only the tool's name, maybe with a few words or arguments after it
+ */
+function wroteListenTool(text: string): boolean {
+  return LISTEN_TOOLS.some((t) => new RegExp(`^[\\s*_\`]*${t}\\b[^\\n]{0,60}$`, "m").test(text));
 }
 
 /** A background task as GET /v1/tasks/<id> reports it (finished ones are kept for a while) */
@@ -1001,6 +1025,11 @@ ${text}`;
    * a note about an unknown speaker: ask who is speaking (once, and again after PI_BRIDGE_VOICE_ASK_AGAIN_DAYS),
    * or that the voice was heard before
    */
+  /** The words are an unknown voice's (voiceText adds the note: maybe not said to pi) */
+  private unknownSpeaker(text: string): boolean {
+    return Boolean(this.voices && filterVoices(text).speaker?.id);
+  }
+
   private async voiceText(key: string, text: string, playing?: string): Promise<string> {
     const f = filterVoices(text);
     if (f.dropped.length) {
@@ -1076,13 +1105,25 @@ ${text}`;
     }
   }
 
+  /** What pi said about an unknown voice's words, held until it decided they were said to it, goes out now */
+  private releaseHold(run: Run): void {
+    const held = run.hold;
+    if (!held) return;
+    run.hold = undefined;
+    if (run.notForMe !== undefined) return;
+    const to = run.writer ?? (run.buffer ? { write: (s: string) => run.buffer!.push(s) } : undefined);
+    if (to) for (const line of held) to.write(line);
+  }
+
   private onEvent(entry: Entry, event: { type: string; [k: string]: any }): void {
     const run = entry.run;
     if (!run) return;
     // an early answer that no request has adopted yet: its output waits in the buffer
     const w: { write(s: string): unknown } | undefined = run.detached
       ? undefined
-      : run.writer ?? (run.buffer ? { write: (s: string) => run.buffer!.push(s) } : undefined);
+      : run.hold
+        ? { write: (s: string) => run.hold!.push(s) }
+        : run.writer ?? (run.buffer ? { write: (s: string) => run.buffer!.push(s) } : undefined);
     switch (event.type) {
       case "message_start":
         if (event.message?.role === "assistant") run.timing.llmStart();
@@ -1111,6 +1152,21 @@ ${text}`;
           const sep = s.trim() || run.spokeSomething ? " " : "";
           if (s || sep) w.write(`${JSON.stringify({ t: "text", d: `${s}${sep}` })}\n`);
           run.spokeSomething ||= s.trim().length > 0;
+        }
+        if (run.hold && event.message?.role === "assistant") {
+          const calls = toolCalls(event.message);
+          if (calls.some((c) => LISTEN_TOOLS.includes(c))) {
+            run.hold = undefined; // not said to pi: what it wrote first was its thinking aloud
+          } else if (!calls.length && wroteListenTool(txt)) {
+            // it meant to call not_for_me but wrote it out: the same, staying quiet
+            run.hold = undefined;
+            run.notForMe = "";
+            this.log.info(`${entry.key}: not_for_me written as text, taken as the call`);
+          } else if (calls.length && calls.every((c) => DECIDING_TOOLS.includes(c))) {
+            run.hold = []; // still deciding (looking up the voices): what it wrote around that is thinking aloud
+          } else {
+            this.releaseHold(run); // it answers (or works on it): say it
+          }
         }
         break;
       }
@@ -1173,6 +1229,7 @@ ${text}`;
       meta: {},
       buffer: [],
       gate: new Gate(),
+      hold: this.unknownSpeaker(text) ? [] : undefined,
     };
     entry.run = run;
     const session = entry.session;
@@ -1356,6 +1413,7 @@ ${text}`;
           spokeSomething: false,
           timing,
           meta,
+          hold: this.unknownSpeaker(text) ? [] : undefined,
         };
     if (early) {
       // what the early answer said so far goes out now, the rest as it comes; its tool calls may run
@@ -1372,6 +1430,7 @@ ${text}`;
 
     const detach = () => {
       if (run.detached || res.writableEnded) return;
+      this.releaseHold(run);
       run.detached = true;
       const rest = run.filter.flush();
       if (rest) send({ t: "text", d: rest });
@@ -1442,6 +1501,7 @@ ${text}`;
       return;
     }
     if (!run.detached) {
+      this.releaseHold(run);
       const rest = run.filter.flush();
       if (rest) send({ t: "text", d: rest });
       if (error) send({ t: "error", message: error });

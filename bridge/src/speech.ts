@@ -11,6 +11,9 @@
  *  - **bold**, *italic*, `inline code`, ~~strike~~ markers are removed
  *  - [text](url) becomes "text", bare URLs become "a link"
  *  - emojis are removed
+ *  - what a model writes that is not meant to be said: a line that is all *stage direction*, an echo of the
+ *    transcript's labels and notes ("[unknown voice 3f2a] ...", "[System: ...]", "[Anders] speaks: ..."), and a
+ *    tool's name written out instead of called ("not_for_me with remark"); a leading "[Name]" label is removed
  */
 export class SpeechFilter {
   private buf = "";
@@ -33,7 +36,8 @@ export class SpeechFilter {
     // Partial line: speak complete sentences early (not inside code, tables or a possible fence)
     if (!this.inCode && this.buf.length > 0) {
       const t = this.buf.trimStart();
-      if (!t.startsWith("`") && !t.startsWith("|")) {
+      // (nor a line that may turn out to be a stage direction or an echoed label: it is judged whole)
+      if (!t.startsWith("`") && !t.startsWith("|") && !/^(\*(?!\*)|\[)/.test(t)) {
         const m = /^[\s\S]*[^\d\s][.!?:;](?=\s)/.exec(this.buf);
         if (m && m[0].length > 0) {
           const head = m[0];
@@ -71,6 +75,8 @@ export class SpeechFilter {
     if (this.inCode) return "";
     let s = raw;
     if (!this.lineStarted) {
+      if (NOT_SPOKEN.some((re) => re.test(s))) return complete ? "\n" : "";
+      s = s.replace(LEADING_LABEL, "");
       // table rows
       if (/^\s*\|/.test(s)) {
         if (/^\s*\|?[\s:|-]+\|?\s*$/.test(s)) return "";
@@ -110,6 +116,17 @@ function inline(s: string): string {
  */
 const EMOJI =
   / ?(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[\u{1F3FB}-\u{1F3FF}\u200D\uFE0E\uFE0F\u20E3])+/gu;
+
+/** Whole lines that are not meant to be said (see the class doc) */
+const NOT_SPOKEN = [
+  /^\s*\*(?!\*)[^*\n]+\*\s*$/, // *waits a few seconds*
+  /^[\s*_]*\[(?:unknown voice\b|system:|time:|context\b)[^\]]*\]/i,
+  /^[\s*_]*(?:\[[^\]\n]{1,60}\]|"[^"\n]{1,60}")\s+speaks:/i,
+  /^[\s*_`]*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b[^\n]{0,60}$/, // not_for_me, voice_list {...}
+];
+
+/** A speaker label in front of a line ("[Anders] ...", "[Anders] — ...") */
+const LEADING_LABEL = /^\s*\[[^\]\n]{1,60}\]\s*(?:[—–-]\s*)?/;
 
 /** Convenience for whole strings. */
 export function toSpeech(markdown: string): string {
