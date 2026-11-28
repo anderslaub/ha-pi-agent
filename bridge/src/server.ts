@@ -234,6 +234,8 @@ interface Entry {
   run?: Run;
   /** answered messages since the last summary for the short-term memory */
   turns: number;
+  /** requests it has had (the first one opens the conversation) */
+  requests?: number;
   /** the context block (time, short-term memory) went in front of the first message */
   contextSent: boolean;
   /** when the conversation started, and who it was with (for the summary) */
@@ -1025,18 +1027,27 @@ ${text}`;
    * a note about an unknown speaker: ask who is speaking (once, and again after PI_BRIDGE_VOICE_ASK_AGAIN_DAYS),
    * or that the voice was heard before
    */
-  /** The words are an unknown voice's (voiceText adds the note: maybe not said to pi) */
-  private unknownSpeaker(text: string): boolean {
-    return Boolean(this.voices && filterVoices(text).speaker?.id);
+  /**
+   * The words are an unknown voice's, maybe not said to pi (voiceText adds the note). Not when they opened the
+   * conversation: the wake word or the talk button says they talk to pi.
+   */
+  private unknownSpeaker(text: string, opening = false): boolean {
+    return !opening && Boolean(this.voices && filterVoices(text).speaker?.id);
   }
 
-  private async voiceText(key: string, text: string, playing?: string): Promise<string> {
+  /** The first request of a conversation: after a wake word (the noise filter's first check), or a new session */
+  private static opening(entry: Entry, screen?: string): boolean {
+    return screen === "first" || (!entry.requests && screen !== "retry");
+  }
+
+  private async voiceText(key: string, text: string, playing?: string, opening = false): Promise<string> {
     const f = filterVoices(text);
     if (f.dropped.length) {
       this.log.info(`${key}: left out ${f.dropped.length} stretch(es) by other unknown voices: ${f.dropped.map((d) => `"${d.text.slice(0, 60)}"`).join(", ")}`);
     }
     if (f.speaker?.id && this.voices) {
-      return `${unknownSpeakerNote(f.speaker.id, await this.asker!.decide(f.speaker.id), Date.now(), playing)} ${f.text}`;
+      const decision = await this.asker!.decide(f.speaker.id, Date.now(), opening);
+      return `${unknownSpeakerNote(f.speaker.id, decision, Date.now(), playing, opening)} ${f.text}`;
     }
     return f.text;
   }
@@ -1209,7 +1220,8 @@ ${text}`;
       entry = await p;
     }
     const media = this.lastMedia && Date.now() - this.lastMedia.at < 120_000 ? this.lastMedia.media : undefined;
-    const voiced = await this.voiceText(key!, text, describeMedia(media));
+    const opening = isNew || !entry.requests;
+    const voiced = await this.voiceText(key!, text, describeMedia(media), opening);
     // busy, or an interruption note is waiting (it belongs in front of the real request)
     if (entry.run || this.early || this.interruption) {
       if (isNew) this.dispose(key!, entry);
@@ -1229,7 +1241,7 @@ ${text}`;
       meta: {},
       buffer: [],
       gate: new Gate(),
-      hold: this.unknownSpeaker(text) ? [] : undefined,
+      hold: this.unknownSpeaker(text, opening) ? [] : undefined,
     };
     entry.run = run;
     const session = entry.session;
@@ -1364,8 +1376,10 @@ ${text}`;
       }
     }
     const meta = { conversation_id: req.conversation_id, device_id: req.device_id, satellite_id: req.satellite_id };
+    const opening = Bridge.opening(entry, req.screen);
+    entry.requests = (entry.requests ?? 0) + 1;
     if (!early) {
-      prompt = await this.voiceText(key, text, describeMedia(req.media));
+      prompt = await this.voiceText(key, text, describeMedia(req.media), opening);
       if (req.screen === "retry") prompt = withScreenContext(prompt, req.screen_previous);
       if (this.interruption && Date.now() - this.interruption.at < 60_000) {
         prompt = `${interruptionNote(this.interruption)} ${prompt}`;
@@ -1413,7 +1427,7 @@ ${text}`;
           spokeSomething: false,
           timing,
           meta,
-          hold: this.unknownSpeaker(text) ? [] : undefined,
+          hold: this.unknownSpeaker(text, opening) ? [] : undefined,
         };
     if (early) {
       // what the early answer said so far goes out now, the rest as it comes; its tool calls may run

@@ -78,3 +78,16 @@ test("whose voice starts a transcript", () => {
   assert.equal(speakerKind("[?] hi"), undefined);
   assert.equal(speakerKind("hi"), undefined);
 });
+
+test("an unknown voice that opened the conversation is asked who it is, also when asked before", async () => {
+  const DAY = 86_400_000;
+  const asker = new VoiceAsker({ list: async () => ({ known: [], recent: [] }), asked: async () => ({}) }, 30 * DAY);
+  assert.equal((await asker.decide("3f2a", 0)).ask, true);
+  assert.equal((await asker.decide("3f2a", 1000)).ask, false);
+  const again = await asker.decide("3f2a", 2000, true);
+  assert.equal(again.ask, true);
+  const note = unknownSpeakerNote("3f2a", again, 2000, "TCL TV is on.", true);
+  assert.match(note, /ask who is speaking/);
+  assert.match(note, /voice_learn \(voice "3f2a"\)/);
+  assert.doesNotMatch(note, /not_for_me|TV/);
+});

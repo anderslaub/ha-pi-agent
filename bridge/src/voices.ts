@@ -124,7 +124,8 @@ export class VoiceAsker {
     this.askAgainMs = askAgainMs;
   }
 
-  async decide(id: string, now = Date.now()): Promise<AskDecision> {
+  /** `always`: ask now whatever happened before (they started the conversation: see unknownSpeakerNote) */
+  async decide(id: string, now = Date.now(), always = false): Promise<AskDecision> {
     let voice: UnknownVoice | undefined;
     try {
       voice = (await this.client.list()).recent.find((v) => v.id === id);
@@ -134,7 +135,7 @@ export class VoiceAsker {
     const stored = voice?.asked ? voice.asked * 1000 : undefined;
     const askedBefore = Math.max(stored ?? -Infinity, this.local.get(id) ?? -Infinity);
     const before = Number.isFinite(askedBefore) ? askedBefore : undefined;
-    const ask = before === undefined || now - before >= this.askAgainMs;
+    const ask = always || before === undefined || now - before >= this.askAgainMs;
     if (ask) {
       this.local.set(id, now);
       await this.client.asked(id).catch(() => undefined);
@@ -146,7 +147,23 @@ export class VoiceAsker {
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 /** The note in front of the user's words when the speaker's voice is unknown */
-export function unknownSpeakerNote(id: string, d: boolean | AskDecision, now = Date.now(), playing?: string): string {
+export function unknownSpeakerNote(
+  id: string,
+  d: boolean | AskDecision,
+  now = Date.now(),
+  playing?: string,
+  opening = false,
+): string {
+  if (opening) {
+    // the wake word or the talk button: this was said to the assistant, whoever it is (often someone it knows, on
+    // another microphone): ask, and the voice is learned
+    return (
+      `[System: this conversation was just started with you (the wake word or the talk button) in a voice you do ` +
+      `not know by name (unknown voice ${id}), so it was said to you. Before anything else, ask who is speaking, in ` +
+      `a few words. When they tell you, remember it with voice_learn (voice "${id}"), then do what they asked. If ` +
+      `they are a guest or would rather not say, just carry on.]`
+    );
+  }
   const decision: AskDecision = typeof d === "boolean" ? { ask: d } : d;
   const v = decision.voice;
   // heard before this conversation: more than a few stretches, first more than an hour ago
