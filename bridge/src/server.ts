@@ -85,6 +85,12 @@ const WAKEUP_TOOLS = ["wakeup_set", "wakeup_list", "wakeup_cancel"];
 const VOICE_TOOLS = ["voice_learn", "voice_forget", "voice_list"];
 const HISTORY_TOOLS = ["conversation_search", "conversation_read", "conversation_delete"];
 const LISTEN_TOOLS = ["not_for_me"];
+/**
+ * After pi stops an answer, the model server only notices the closed connection a moment later (llama.cpp: about
+ * 10 ms). A new request sent before that finds the conversation's slot still busy and goes to another one, which
+ * has none of the conversation cached: the whole prompt is read again (15 s for 10k tokens on a local model).
+ */
+export const ABORT_SETTLE_MS = 150;
 /** pi's saved conversations (session files, one folder per working directory) */
 const sessionsDir = () => path.join(getAgentDir(), "sessions");
 const warmupFile = () => path.join(getAgentDir(), "va-bridge-warmup.json");
@@ -104,7 +110,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.8.3";
+export const BRIDGE_VERSION = "0.8.4";
 
 export interface Logger {
   info(msg: string): void;
@@ -1281,6 +1287,7 @@ ${text}`;
     e.run.gate!.open(false);
     await e.entry.session.abort().catch(() => undefined);
     await e.done;
+    await new Promise((r) => setTimeout(r, ABORT_SETTLE_MS)); // the model server lets go of the slot
     e.entry.run = undefined;
     if (e.isNew) {
       const file = e.entry.session.sessionManager.getSessionFile();
@@ -1399,6 +1406,7 @@ ${text}`;
       const t0 = Date.now();
       void entry.session.abort().catch(() => undefined);
       while (entry.run?.abandoned && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, ABORT_SETTLE_MS)); // the model server lets go of the slot
       this.log.info(`${key}: waited ${Date.now() - t0} ms for the interrupted answer to stop`);
     }
 
