@@ -19,6 +19,7 @@
   },
   "files": [
     "bridge/src",
+    "bridge/skills",
     "bridge/systemd",
     "README.md",
     "LICENSE"
@@ -26,11 +27,14 @@
   "pi": {
     "extensions": [
       "./bridge/src/extension.ts"
+    ],
+    "skills": [
+      "./bridge/skills"
     ]
   },
   "scripts": {
     "bridge": "node bridge/src/cli.ts",
-    "test": "node --test \"bridge/test/*.test.ts\""
+    "test": "node --test \"bridge/test/*.test.ts\" \"hamsters/test/*.test.ts\""
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

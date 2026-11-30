@@ -45,6 +45,8 @@ export interface BridgeConfig {
   memoryKeepDays: number;
   /** the wake-up tools (wakeups.ts) */
   wakeups: boolean;
+  /** the send_message tool (notices.ts): pass a message on to someone, as a notification Home Assistant sends */
+  messages: boolean;
   /**
    * The speaker recognition service (its base URL; the API is in voices.ts) behind a speech-to-text that labels
    * who is speaking: the voice tools (voice_learn ...) name voices there. Unset: no voice tools; labels in the
@@ -85,6 +87,7 @@ export interface ConfigFile {
   summaryAfterMinutes?: number;
   memoryKeepDays?: number;
   wakeups?: boolean;
+  messages?: boolean;
   speakerIdUrl?: string;
   speakerIdToken?: string;
   voiceAskAgainDays?: number;
@@ -155,6 +158,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, file = configPa
     summaryAfterMinutes: Number(env.PI_BRIDGE_SUMMARY_AFTER_MIN || f.summaryAfterMinutes || 1),
     memoryKeepDays: Number(env.PI_BRIDGE_MEMORY_KEEP_DAYS || f.memoryKeepDays || 3),
     wakeups: env.PI_BRIDGE_WAKEUPS ? env.PI_BRIDGE_WAKEUPS !== "0" : f.wakeups !== false,
+    messages: env.PI_BRIDGE_MESSAGES ? env.PI_BRIDGE_MESSAGES !== "0" : f.messages !== false,
     speakerIdUrl: env.PI_BRIDGE_SPEAKER_ID_URL || f.speakerIdUrl || undefined,
     speakerIdToken: env.PI_BRIDGE_SPEAKER_ID_TOKEN || f.speakerIdToken || undefined,
     voiceAskAgainDays: num(env.PI_BRIDGE_VOICE_ASK_AGAIN_DAYS, f.voiceAskAgainDays, 30),

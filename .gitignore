@@ -9,3 +9,7 @@ docker/.env
 docker/SYSTEM.md
 docker/compose.override.yaml
 docker/workspace/
+
+# Your own hamster types and what hamsters make (examples: hamsters/examples/*.example.md)
+.pi/hamsters/
+hamster-work/

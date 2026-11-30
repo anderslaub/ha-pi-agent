@@ -1,0 +1,23 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "ollama-cloud": {
+      "baseUrl": "https://ollama.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$OLLAMA_API_KEY",
+      "models": [{ "id": "gpt-oss:120b" }, { "id": "gpt-oss:20b" }]
+    },
+    "llama-desk": {
+      "baseUrl": "http://desk.lan:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "models": [{ "id": "qwen3-8b" }]
+    },
+    "sd-desk": {
+      "baseUrl": "http://desk.lan:7860/v1",
+      "api": "openai-images",
+      "apiKey": "none",
+      "models": [{ "id": "flux-schnell" }]
+    }
+  }
+}

@@ -43,6 +43,8 @@ class FakeBridge:
         self.app.router.add_post("/v1/turn", self.turn)
         self.app.router.add_get("/v1/events", self.stream_events)
         self.app.router.add_get("/v1/tasks/{task_id}", self.task)
+        self.app.router.add_post("/v1/prompt", self.prompt)
+        self.prompts: list[dict[str, Any]] = []
         self.tasks: dict[str, dict[str, Any]] = {}
         self.server = TestServer(self.app)
 
@@ -65,11 +67,21 @@ class FakeBridge:
         await resp.write_eof()
         return resp
 
+    async def prompt(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        self.prompts.append(body)
+        if body.get("file") == "missing.md":
+            return web.json_response({"error": 'no prompt file "missing.md"'}, status=400)
+        if body.get("only_if_idle"):
+            return web.json_response({"started": False, "reason": "busy"})
+        return web.json_response({"started": True, "conversation_id": "pi-run-1"})
+
     async def task(self, request: web.Request) -> web.Response:
         task = self.tasks.get(request.match_info["task_id"])
         return web.json_response(task) if task else web.json_response({"error": "unknown task"}, status=404)
 
     async def stream_events(self, request: web.Request) -> web.StreamResponse:
+        self.events_query = dict(request.query)
         resp = web.StreamResponse()
         await resp.prepare(request)
         await resp.write(b'{"t": "hello", "last_id": 0}\n')

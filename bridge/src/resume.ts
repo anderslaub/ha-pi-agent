@@ -44,6 +44,15 @@ export class ConversationFiles {
     return undefined;
   }
 
+  /** The conversation that continues this session file (the most recently used one, if several) */
+  keyFor(file: string): string | undefined {
+    let best: string | undefined;
+    for (const [k, v] of Object.entries(this.map)) {
+      if (v.file === file && (!best || v.used > this.map[best].used)) best = k;
+    }
+    return best && fs.existsSync(file) ? best : undefined;
+  }
+
   set(key: string, file: string, now = Date.now()): void {
     if (!ConversationFiles.resumable(key)) return;
     this.map[key] = { file, used: now };

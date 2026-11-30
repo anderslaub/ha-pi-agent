@@ -103,3 +103,20 @@ export class TurnTiming {
     };
   }
 }
+
+const sec = (ms: number | undefined) => (ms === undefined ? "?" : `${(ms / 1000).toFixed(2)}s`);
+
+/** One log line: where a turn's time went ("total 3.10s, session 0.01s, first text 1.20s, model 1: ...") */
+export function timingLine(t: TurnTiming): string {
+  const j = t.toJSON();
+  const parts = [`total ${sec(j.done)}`];
+  if (j.session_ready !== undefined && j.session_ready > 200) parts.push(`session ${sec(j.session_ready)}`);
+  if (j.screened !== undefined) parts.push(`screened at ${sec(j.screened)}`);
+  parts.push(j.first_text !== undefined ? `first text ${sec(j.first_text)} (${j.text_pieces} pieces)` : "no text");
+  j.llm.forEach((c, i) =>
+    parts.push(`model ${i + 1}: ${sec(c.start)}→${sec(c.end)}, first token +${sec(c.first_token !== undefined ? c.first_token - c.start : undefined)}, ${c.chars} chars`),
+  );
+  for (const tool of j.tools) parts.push(`tool ${tool.name} ${sec(tool.ms)} at ${sec(tool.start)}`);
+  if (j.detached !== undefined) parts.push(`background at ${sec(j.detached)}`);
+  return parts.join(", ");
+}

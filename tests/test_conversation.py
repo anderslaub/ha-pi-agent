@@ -425,3 +425,149 @@ async def test_wakeup_asks_and_listens_or_announces(hass: HomeAssistant, bridge,
     await wait_for(announce)
     assert announce[0].data["message"] == "Time for the dentist."
     assert len(start) == 1
+
+
+async def _settle(hass, done=lambda: False):
+    for _ in range(50):
+        await asyncio.sleep(0.05)
+        await hass.async_block_till_done()
+        if done():
+            return
+
+
+async def test_notice_event_for_tasks_wakeups_and_notices(hass: HomeAssistant, bridge, setup_entry) -> None:
+    """Everything the assistant says by itself comes as pi_agent_notice too, with who and where."""
+    from custom_components.pi_agent.const import EVENT_NOTICE
+
+    async_mock_service(hass, "assist_satellite", "announce")
+    notices = async_capture_events(hass, EVENT_NOTICE)
+    await bridge.events.put(
+        {
+            "t": "task_done",
+            "id": 1,
+            "text": "Done.",
+            "conversation_id": "01M8KK2WTAKC9J2H496AETZXVB",
+            "open_conversation_id": "pi-01M8KK2WTAKC9J2H496AETZXVB",
+            "person": "Anders",
+            "quiet_s": 240,
+        }
+    )
+    await bridge.events.put({"t": "wakeup", "id": 2, "wakeup_id": "w1", "text": "Dentist.", "person": "Jonas"})
+    await bridge.events.put(
+        {"t": "notice", "id": 3, "kind": "message", "text": "Dinner at six.", "to": "Jonas", "from": "Anders",
+         "conversation_id": "pi-msg-1", "open_conversation_id": "pi-msg-1"}
+    )
+    await _settle(hass, lambda: len(notices) >= 3)
+    by_kind = {n.data["kind"]: n.data for n in notices}
+    assert by_kind["task"]["open_conversation_id"] == "pi-01M8KK2WTAKC9J2H496AETZXVB"
+    assert by_kind["task"]["person"] == "Anders" and by_kind["task"]["quiet_s"] == 240
+    assert by_kind["wakeup"]["ref"] == "w1" and by_kind["wakeup"]["person"] == "Jonas"
+    assert by_kind["message"]["to"] == "Jonas" and by_kind["message"]["from"] == "Anders"
+    assert by_kind["message"]["text"] == "Dinner at six."
+
+
+async def test_announce_off_leaves_delivery_to_others(hass: HomeAssistant, bridge, setup_entry) -> None:
+    """With announce off nothing is spoken and no persistent notification is made; the events still come."""
+    from custom_components.pi_agent.const import EVENT_NOTICE, SATELLITE_START_CONVERSATION
+    from homeassistant.components.persistent_notification import _async_get_or_create_notifications
+
+    hass.config_entries.async_update_entry(setup_entry, options={**setup_entry.options, "announce": False})
+    announce = async_mock_service(hass, "assist_satellite", "announce")
+    start = async_mock_service(hass, "assist_satellite", "start_conversation")
+    notices = async_capture_events(hass, EVENT_NOTICE)
+    satellite = "assist_satellite.kattio_box_1"
+    hass.states.async_set(satellite, "idle", {"supported_features": SATELLITE_START_CONVERSATION})
+    await bridge.events.put({"t": "task_done", "id": 1, "satellite_id": satellite, "text": "Done."})
+    await bridge.events.put({"t": "wakeup", "id": 2, "satellite_id": satellite, "text": "How was it?"})
+    await bridge.events.put({"t": "notice", "id": 3, "kind": "prompt", "satellite_id": satellite, "text": "Hi."})
+    await bridge.events.put({"t": "notice", "id": 4, "kind": "message", "to": "Jonas", "text": "Dinner."})
+    await _settle(hass, lambda: len(notices) >= 4)
+    assert len(notices) == 4
+    assert not announce and not start
+    assert not _async_get_or_create_notifications(hass)
+
+
+async def test_message_notice_is_a_notification_when_announcing(hass: HomeAssistant, bridge, setup_entry) -> None:
+    from homeassistant.components.persistent_notification import _async_get_or_create_notifications
+
+    await bridge.events.put({"t": "notice", "id": 1, "kind": "message", "to": "Jonas", "text": "Dinner at six."})
+    await _settle(hass, lambda: bool(_async_get_or_create_notifications(hass)))
+    [n] = _async_get_or_create_notifications(hass).values()
+    assert n["message"] == "Dinner at six." and "Jonas" in n["title"]
+
+
+async def test_run_prompt_action(hass: HomeAssistant, bridge, setup_entry) -> None:
+    """pi_agent.run_prompt hands the prompt to the bridge and answers whether it started; errors are shown."""
+    import pytest
+    from homeassistant.exceptions import ServiceValidationError
+
+    r = await hass.services.async_call(
+        "pi_agent", "run_prompt", {"file": "HEARTBEAT.md", "title": "Heartbeat"}, blocking=True, return_response=True
+    )
+    assert r == {"started": True, "reason": None, "conversation_id": "pi-run-1"}
+    assert bridge.prompts[-1] == {"only_if_idle": False, "file": "HEARTBEAT.md", "title": "Heartbeat", "language": hass.config.language}
+    r = await hass.services.async_call(
+        "pi_agent", "run_prompt", {"text": "Hi", "person": "Anders", "only_if_idle": True}, blocking=True, return_response=True
+    )
+    assert r["started"] is False and r["reason"] == "busy"
+    assert bridge.prompts[-1]["person"] == "Anders"
+    await hass.services.async_call(
+        "pi_agent", "run_prompt", {"file": "HOME", "data": {"who": "Jonas", "lux": 12}}, blocking=True, return_response=True
+    )
+    assert bridge.prompts[-1]["data"] == {"who": "Jonas", "lux": 12}
+    with pytest.raises(ServiceValidationError, match="no prompt file"):
+        await hass.services.async_call("pi_agent", "run_prompt", {"file": "missing.md"}, blocking=True, return_response=True)
+    with pytest.raises(ServiceValidationError, match="one of them"):
+        await hass.services.async_call("pi_agent", "run_prompt", {}, blocking=True, return_response=True)
+
+
+async def test_prompt_notice_event(hass: HomeAssistant, bridge, setup_entry) -> None:
+    """A prompt's answer comes as pi_agent_notice of kind prompt, with its title, display text and who started it."""
+    from custom_components.pi_agent.const import EVENT_NOTICE
+
+    notices = async_capture_events(hass, EVENT_NOTICE)
+    await bridge.events.put(
+        {"t": "notice", "id": 9, "kind": "prompt", "text": "Calm.", "display": "**Calm.**", "title": "Heartbeat",
+         "started_by": "self", "conversation_id": "pi-run-1", "open_conversation_id": "pi-run-1"}
+    )
+    await _settle(hass, lambda: len(notices) >= 1)
+    d = notices[0].data
+    assert (d["kind"], d["title"], d["display"], d["started_by"]) == ("prompt", "Heartbeat", "**Calm.**", "self")
+
+
+async def test_hamster_trace_events(hass: HomeAssistant, bridge, setup_entry, caplog) -> None:
+    """A hamster's run: started and done always (same job_id), the steps only with debug on; all in the log."""
+    from custom_components.pi_agent.const import EVENT_HAMSTER_DONE, EVENT_HAMSTER_STARTED, EVENT_HAMSTER_STEP
+    import logging
+
+    from custom_components.pi_agent.hamsters import describe
+
+    # debug logging off for the integration (the test setup turns everything on)
+    caplog.set_level(logging.INFO, logger="custom_components.pi_agent")
+    started = async_capture_events(hass, EVENT_HAMSTER_STARTED)
+    steps = async_capture_events(hass, EVENT_HAMSTER_STEP)
+    done = async_capture_events(hass, EVENT_HAMSTER_DONE)
+    base = {"t": "hamster", "job_id": "j1", "type": "news"}
+    step = {**base, "phase": "step", "n": 1, "t_ms": 1500, "kind": "tool", "name": "web", "args": '{"q":"x"}',
+            "result": "page", "failed": False, "ms": 800}
+    await bridge.events.put({**base, "id": 1, "phase": "started", "model": "o/m", "waited_ms": 0, "task": "News.",
+                             "conversation_id": "c1"})
+    await bridge.events.put(step)
+    await bridge.events.put({**base, "id": 2, "phase": "done", "status": "done", "total_ms": 3000, "run_ms": 3000,
+                             "turns": 2, "steps": 1, "tokens_in": 900, "tokens_out": 40, "cost": 0, "result": "Cats."})
+    await _settle(hass, lambda: len(done) >= 1)
+    assert bridge.events_query.get("detail") == "1"
+    assert started[0].data["job_id"] == done[0].data["job_id"] == "j1"
+    assert started[0].data["conversation_id"] == "c1"
+    assert "t" not in started[0].data and "id" not in started[0].data
+    assert done[0].data["status"] == "done"
+    assert steps == []
+
+    hass.config_entries.async_update_entry(setup_entry, options={**setup_entry.options, "debug": True})
+    await bridge.events.put(step)
+    await _settle(hass, lambda: len(steps) >= 1)
+    assert steps[0].data["name"] == "web" and steps[0].data["result"] == "page"
+    assert "Hamster news #1 +1.5s (job j1) tool web 0.8s: {\"q\":\"x\"} -> page" in caplog.text
+    assert describe(done[0].data) == (
+        "done after 3.0s (job j1, ran 3.0s, 2 turn(s), 1 step(s), 900→40 tokens): Cats."
+    )

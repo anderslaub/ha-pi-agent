@@ -1,0 +1,40 @@
+{
+  "name": "pi-hamsters",
+  "version": "0.3.0",
+  "description": "Background helpers for pi: hand a job to a helper with its own model, tools and prompt, get a short result back when it is done",
+  "keywords": [
+    "pi-package",
+    "subagents",
+    "background"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anderslaub/ha-pi-agent",
+    "directory": "hamsters"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "src",
+    "skills",
+    "examples",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.5.0"
+  }
+}

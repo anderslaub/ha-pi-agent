@@ -22,8 +22,17 @@ RUN npm install -g npm@latest \
 # The va-bridge pi package. It uses the globally installed pi as its SDK, so both are always the same version.
 COPY package.json README.md LICENSE /opt/va-bridge/
 COPY bridge/src /opt/va-bridge/bridge/src
+COPY bridge/skills /opt/va-bridge/bridge/skills
 RUN mkdir -p /opt/va-bridge/node_modules/@earendil-works \
  && ln -s "$(npm root -g)/@earendil-works/pi-coding-agent" /opt/va-bridge/node_modules/@earendil-works/pi-coding-agent
+# The hamsters pi package (background helpers), with its own dependencies and the same pi as its SDK
+COPY hamsters/package.json hamsters/package-lock.json hamsters/README.md /opt/pi-hamsters/
+RUN cd /opt/pi-hamsters && npm ci --omit=dev --legacy-peer-deps && npm cache clean --force
+COPY hamsters/src /opt/pi-hamsters/src
+COPY hamsters/skills /opt/pi-hamsters/skills
+COPY hamsters/examples /opt/pi-hamsters/examples
+RUN mkdir -p /opt/pi-hamsters/node_modules/@earendil-works \
+ && ln -s "$(npm root -g)/@earendil-works/pi-coding-agent" /opt/pi-hamsters/node_modules/@earendil-works/pi-coding-agent
 COPY docker/entrypoint.sh /usr/local/bin/va-bridge-entrypoint
 # "docker exec -it <container> pi" runs pi as the node user (root would leave root-owned files in ~/.pi)
 COPY docker/pi-as-node.sh /usr/local/sbin/pi

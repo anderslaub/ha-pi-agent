@@ -1,0 +1,31 @@
+run_prompt:
+  fields:
+    text:
+      example: "Look at the calendar and the weather, and tell me what matters today."
+      selector:
+        text:
+          multiline: true
+    file:
+      example: HEARTBEAT.md
+      selector:
+        text:
+    only_if_idle:
+      default: false
+      selector:
+        boolean:
+    person:
+      example: Anders
+      selector:
+        text:
+    title:
+      example: Heartbeat
+      selector:
+        text:
+    data:
+      example: '{"who": "Jonas", "room": "hallway"}'
+      selector:
+        object:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: pi_agent

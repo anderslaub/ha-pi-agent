@@ -66,6 +66,14 @@ services:
       # Past conversations: the assistant can search, read and delete them; deleted after this many days (0: never)
       PI_BRIDGE_HISTORY: ${PI_BRIDGE_HISTORY:-1}
       PI_BRIDGE_CONVERSATION_KEEP_DAYS: ${PI_BRIDGE_CONVERSATION_KEEP_DAYS:-30}
+      # Messages passed on (send_message) (README "Notices, messages and prompts")
+      PI_BRIDGE_MESSAGES: ${PI_BRIDGE_MESSAGES:-1}
+      # Hamsters (hamsters/README.md): background helpers; 0 leaves the package out
+      PI_HAMSTERS: ${PI_HAMSTERS:-1}
+      # their web search (Ollama's web search API) and Ollama Cloud models in models.json ("apiKey": "$OLLAMA_API_KEY")
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
+      # pi's OpenRouter models, among them its image models (make_image, image-model hamsters)
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       # Long-lived Home Assistant access token, for pi's mcp.json ("Authorization": "Bearer ${HA_TOKEN}"):
       # keeps the token out of prompts and config files
       HA_TOKEN: ${HA_TOKEN:-}

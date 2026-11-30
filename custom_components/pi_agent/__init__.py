@@ -10,17 +10,21 @@ from typing import Any
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_TOKEN, CONF_URL, Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
+import voluptuous as vol
 
 from .client import BridgeAuthError, BridgeError, PiBridgeClient
-from . import debug
+from . import debug, hamsters
 from .const import (
     CONF_ANNOUNCE,
     CONF_FAILED_MESSAGE,
     DEFAULT_OPTIONS,
     DOMAIN,
+    EVENT_NOTICE,
     EVENT_TASK_FINISHED,
     EVENT_WAKEUP,
     SATELLITE_START_CONVERSATION,
@@ -32,6 +36,22 @@ from .satellite import async_set_loading, async_set_working, pi_pipeline, tts_me
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.CONVERSATION]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+SERVICE_RUN_PROMPT = "run_prompt"
+RUN_PROMPT_SCHEMA = vol.Schema(
+    {
+        vol.Optional("config_entry_id"): cv.string,
+        vol.Optional("text"): cv.string,
+        vol.Optional("file"): cv.string,
+        vol.Optional("only_if_idle", default=False): cv.boolean,
+        vol.Optional("person"): cv.string,
+        vol.Optional("title"): cv.string,
+        vol.Optional("language"): cv.string,
+        vol.Optional("data"): vol.Any(None, dict),
+    }
+)
 
 
 @dataclass
@@ -50,6 +70,53 @@ class PiAgentData:
 
 
 type PiAgentConfigEntry = ConfigEntry[PiAgentData]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """The actions: run_prompt"""
+
+    async def run_prompt(call: ServiceCall) -> ServiceResponse:
+        entry = _entry_for(hass, call.data.get("config_entry_id"))
+        text = (call.data.get("text") or "").strip()
+        file = (call.data.get("file") or "").strip()
+        if bool(text) == bool(file):
+            raise ServiceValidationError("Give a prompt text or a prompt file (one of them)")
+        request: dict[str, Any] = {"only_if_idle": call.data["only_if_idle"]}
+        if text:
+            request["text"] = text
+        if file:
+            request["file"] = file
+        for key in ("person", "title"):
+            if value := (call.data.get(key) or "").strip():
+                request[key] = value
+        request["language"] = call.data.get("language") or hass.config.language
+        if data := call.data.get("data"):
+            request["data"] = {str(k): v for k, v in data.items()}
+        try:
+            result = await entry.runtime_data.client.run_prompt(request)
+        except BridgeError as err:
+            raise ServiceValidationError(str(err)) from err
+        debug.log(hass, entry, f"Run prompt ({request.get('title') or file or 'text'}): {result}")
+        return {
+            "started": bool(result.get("started")),
+            "reason": result.get("reason"),
+            "conversation_id": result.get("conversation_id"),
+        }
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_RUN_PROMPT, run_prompt, schema=RUN_PROMPT_SCHEMA, supports_response=SupportsResponse.OPTIONAL
+    )
+    return True
+
+
+def _entry_for(hass: HomeAssistant, entry_id: str | None) -> PiAgentConfigEntry:
+    """The loaded Pi Agent entry asked for, or the only (first) loaded one"""
+    entries = [e for e in hass.config_entries.async_loaded_entries(DOMAIN)]
+    if entry_id:
+        entries = [e for e in entries if e.entry_id == entry_id]
+    if not entries:
+        raise ServiceValidationError("No Pi Agent is set up and running" + (f" with id {entry_id}" if entry_id else ""))
+    return entries[0]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: PiAgentConfigEntry) -> bool:
@@ -105,6 +172,10 @@ async def _async_listen_for_tasks(
                     hass.async_create_task(_async_deliver(hass, entry, event))
                 elif event.get("t") == "wakeup":
                     hass.async_create_task(_async_wakeup(hass, entry, event))
+                elif event.get("t") == "notice":
+                    hass.async_create_task(_async_notice(hass, entry, event))
+                elif event.get("t") == "hamster":
+                    hamsters.handle(hass, entry, event)
         except BridgeAuthError:
             _LOGGER.error("The pi bridge rejected the token; background results are not delivered")
             entry.async_start_reauth(hass)
@@ -203,6 +274,7 @@ async def _async_deliver(
             "seconds": event.get("seconds"),
         },
     )
+    _fire_notice(hass, "task", event, text, success=not failed)
     seconds = event.get("seconds")
     debug.log(
         hass,
@@ -290,6 +362,9 @@ async def _async_wakeup(hass: HomeAssistant, entry: PiAgentConfigEntry, event: d
         {"text": text, "note": event.get("note"), "satellite_id": satellite, "device_id": event.get("device_id")},
     )
     debug.log(hass, entry, f"Wake-up ({satellite or event.get('device_id') or 'no device'}): {text}")
+    _fire_notice(hass, "wakeup", event, text)
+    if not {**DEFAULT_OPTIONS, **entry.options}[CONF_ANNOUNCE]:
+        return
     context = None
     if text.endswith("?"):
         context = (
@@ -299,3 +374,52 @@ async def _async_wakeup(hass: HomeAssistant, entry: PiAgentConfigEntry, event: d
     if await _async_speak(hass, entry, satellite, text, context):
         return
     persistent_notification.async_create(hass, text, title=entry.title)
+
+
+NOTICE_FIELDS = (
+    "conversation_id",
+    "open_conversation_id",
+    "session_id",
+    "satellite_id",
+    "device_id",
+    "person",
+    "to",
+    "from",
+    "quiet_s",
+    "note",
+    "display",
+    "title",
+    "prompt",
+    "started_by",
+)
+
+
+def _fire_notice(hass: HomeAssistant, kind: str, event: dict[str, Any], text: str, success: bool = True) -> None:
+    """One event for everything the assistant says by itself, whatever the bridge called it."""
+    data: dict[str, Any] = {"kind": kind, "text": text, "success": success}
+    data.update({k: event.get(k) for k in NOTICE_FIELDS if event.get(k) is not None})
+    if kind == "wakeup" and event.get("wakeup_id"):
+        data["ref"] = event["wakeup_id"]
+    elif event.get("ref"):
+        data["ref"] = event["ref"]
+    hass.bus.async_fire(EVENT_NOTICE, data)
+
+
+async def _async_notice(hass: HomeAssistant, entry: PiAgentConfigEntry, event: dict[str, Any]) -> None:
+    """A notice of a kind without a delivery of its own (a hamster, a prompt run from outside, a message passed on): the event,
+    and with "announce", spoken on its satellite or else a persistent notification."""
+    text = str(event.get("text") or "").strip()
+    if not text:
+        return
+    kind = str(event.get("kind") or "notice")
+    _fire_notice(hass, kind, event, text)
+    satellite = event.get("satellite_id")
+    debug.log(hass, entry, f"Notice, {kind} ({satellite or event.get('to') or event.get('person') or 'no one'}): {text}")
+    if not {**DEFAULT_OPTIONS, **entry.options}[CONF_ANNOUNCE]:
+        return
+    if kind != "message" and await _async_speak(hass, entry, satellite, text):
+        return
+    title = f"{entry.title}: message for {event['to']}" if kind == "message" and event.get("to") else entry.title
+    if kind == "prompt" and event.get("title"):
+        title = f"{entry.title}: {event['title']}"
+    persistent_notification.async_create(hass, str(event.get("display") or text), title=title)

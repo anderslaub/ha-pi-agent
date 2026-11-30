@@ -41,7 +41,7 @@
           "reply_budget": "Reply budget",
           "session_mode": "Conversation memory",
           "reset_hours": "Start a fresh session after",
-          "announce": "Announce results of long tasks",
+          "announce": "Announce what the assistant says by itself",
           "detach_message": "Message when a task continues in the background",
           "busy_message": "Message when pi is still busy",
           "failed_message": "Message when a background task fails",
@@ -61,7 +61,7 @@
           "noise_filter": "Wake words also fire on the TV or radio. Voice devices then first check whether what was heard after the wake word was meant for the assistant. If not, the assistant makes a remark about it and asks; if the answer is background noise too, it stops listening without a word. ESPHome devices need a fresh conversation per wake word (and a pi_agent_dismiss action to also end their own chat mode).",
           "media_players": "When an unknown voice speaks, the assistant is told which of these are playing or on, and what, so it can tell the TV or radio from a person. Pick every one that makes sound (a TV that is no media player in Home Assistant: its remote or plug); then nothing on also counts, and an unknown voice is more likely a person. Empty: every media player except the voice device's own, and only what is playing counts.",
           "debug": "Log every text to and from pi (what was heard, pi's replies, tool calls, background results) in the Home Assistant log and the logbook.",
-          "announce": "Spoken on the voice device in the voice of the assistant that uses pi. ESPHome devices with a pi_agent_working action show that pi is working meanwhile."
+          "announce": "Results of long tasks, wake-ups and other notices are spoken on the voice device in the voice of the assistant that uses pi, or shown as a notification. Turn off when another integration (such as Kattio) or an automation delivers them: the pi_agent_notice event is always fired. ESPHome devices with a pi_agent_working action show that pi is working meanwhile."
         }
       }
     }
@@ -71,6 +71,42 @@
       "options": {
         "per_conversation": "New pi session for every conversation",
         "per_device": "One ongoing pi session per device"
+      }
+    }
+  },
+  "services": {
+    "run_prompt": {
+      "name": "Run prompt",
+      "description": "Wake the assistant with a prompt, in a new conversation, in the background. Its answer arrives as a pi_agent_notice event (kind \"prompt\"); it may answer [quiet] to say nothing.",
+      "fields": {
+        "text": {
+          "name": "Prompt",
+          "description": "What the assistant should do. Give this or a prompt file."
+        },
+        "file": {
+          "name": "Prompt file",
+          "description": "A file in the assistant's working folder or its prompts/ folder (e.g. HEARTBEAT.md, or dreaming for prompts/dreaming.md). The assistant can keep it up to date itself."
+        },
+        "only_if_idle": {
+          "name": "Only if idle",
+          "description": "Skip it while a conversation is going on (a request in the last minute)."
+        },
+        "person": {
+          "name": "Run for",
+          "description": "The name of the person it is for (their answer goes to them). Empty: the assistant started it itself."
+        },
+        "title": {
+          "name": "Title",
+          "description": "A short name, used for the conversation and the notification (e.g. Heartbeat)."
+        },
+        "data": {
+          "name": "Data",
+          "description": "Values for the prompt: each fills its {name} placeholder; values without one are listed under the prompt (e.g. who came home)."
+        },
+        "config_entry_id": {
+          "name": "Pi Agent",
+          "description": "Which Pi Agent, when there are several."
+        }
       }
     }
   }

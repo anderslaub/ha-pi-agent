@@ -43,6 +43,9 @@ The repository is two things at once: a HACS integration (`custom_components/pi_
     this morning?").
 - **Busy handling.** Talk to it while a background task is running and your request is queued as a
   follow-up.
+- **It speaks up by itself.** Wake-ups it sets, results of hamsters (background helpers with their own model and
+  tools, [pi-hamsters](hamsters/README.md)), prompts run by Home Assistant automations (a heartbeat, a summary of the day: the `pi_agent.run_prompt` action), and messages passed on to someone ("tell Jonas
+  ..."): all come as `pi_agent_notice` events, with who and which conversation, for delivery to the right person.
 
 ## Install
 
@@ -153,8 +156,8 @@ Home Assistant then runs the pi pipeline only when that wake word is heard.
 | Reply budget | 15 s | After this long, the task continues in the background |
 | Conversation memory | per conversation | Or one ongoing session per device |
 | Start a fresh session after | 4 h | Per-device mode only |
-| Announce results of long tasks | on | Spoken in the voice of the assistant that uses pi. Off = only the event and notification |
-| Debug mode | off | Logs every text to and from pi (heard, replies, tool calls, background results) in the HA log and the logbook |
+| Announce what the assistant says by itself | on | Results of long tasks, wake-ups, hamsters, prompts run by automations and messages: spoken in the voice of the assistant that uses pi, or a persistent notification. Off = only the events (`pi_agent_notice`, ...), for an integration such as Kattio or an automation that delivers them |
+| Debug mode | off | Logs every text to and from pi (heard, replies, tool calls, background results) in the HA log and the logbook, and every step of a hamster's run (see *Tracing hamsters*) |
 | Background / busy / failed messages | English | Change them if your assistant speaks another language. In the failed message, `{error}` is replaced by the reason |
 | Working directory | bridge default | Where pi starts (its project `AGENTS.md`, `.pi/` apply) |
 | Ignore background speech after a false wake-up | on | The noise filter, see below |
@@ -229,6 +232,83 @@ is heard (`assist_satellite.start_conversation`). Without a voice device it beco
 fires the `pi_agent_wakeup` event. Wake-ups are kept in `~/.pi/agent/va-bridge-wakeups.json`; one that was due
 while the bridge was down is done up to 30 minutes late.
 
+### Notices, messages and prompts
+
+Everything the assistant says by itself (a finished background task, a wake-up, a hamster's result, a prompt run by
+an automation, a message passed on) also fires **`pi_agent_notice`**, in one form, for whatever delivers it (with *Announce* off,
+only that):
+
+| Field | |
+|---|---|
+| `kind` | `task`, `wakeup`, `hamster`, `prompt`, `message` |
+| `text` | what the assistant says, fit to be spoken |
+| `display` | the same as written (Markdown, links), when it differs: for pages and notifications |
+| `conversation_id` | the conversation it belongs to (Home Assistant's id), if any |
+| `open_conversation_id` | an id that continues the same pi session when sent back as `conversation_id` (Home Assistant replaces an expired ULID with a new conversation; this id is kept) |
+| `satellite_id`, `device_id` | the voice device of that conversation |
+| `person` | who the conversation was with: the Home Assistant user, else the voice known by name |
+| `quiet_s` | seconds since the conversation's last request (someone there or not) |
+| `to`, `from` | a message: who it is for, who asked |
+| `title`, `prompt`, `started_by` | a prompt: its title, its text (not when it came from a file), `person` or `self` |
+| `ref`, `note`, `success`, `session_id` | the wake-up's or job's id, the wake-up's note or hamster type, ... |
+
+A wake-up continues the conversation it was set in (resumed from disk when the bridge let go of it).
+
+**Messages passed on**: with the `send_message(to, message)` tool ("tell Jonas dinner is at six") the receiver gets
+a new conversation (id `pi-msg-...`) that already knows what was passed on, from whom, and they can answer there.
+The notice of kind `message` carries it; delivering it to that person is up to the receiver of the event (Kattio
+does it). Off with `PI_BRIDGE_MESSAGES=0`.
+
+**Hamsters**: with the [pi-hamsters](hamsters/README.md) package loaded (the Docker image has it), the assistant can
+hand longer jobs to background helpers with their own model and tools. When one is done, the bridge gives the
+assistant a turn in the conversation that sent it, and what it says comes as a notice of kind `hamster`.
+
+**Prompts run by automations** (`pi_agent.run_prompt`): wake the assistant from Home Assistant with a prompt, in
+a new conversation, in the background. A heartbeat is an automation with a time trigger; a summary of the day, a
+check on stuck hamsters or "someone came home" (a motion sensor, a person's state) work the same way.
+
+| Field | |
+|---|---|
+| `text` or `file` | the prompt, or a file in the assistant's working folder or its `prompts/` folder (`HEARTBEAT.md`, `dreaming` for `prompts/dreaming.md`): the assistant can keep it up to date itself |
+| `only_if_idle` | skip it while a conversation is going on (a turn running, or a request in the last minute) |
+| `person` | who it is for (a name); empty: the assistant started it itself |
+| `title` | a short name (`Heartbeat`) for the conversation and the notification |
+| `data` | values passed along (`who: "{{ trigger.to_state.name }}"`): each fills its `{name}` placeholder in the prompt; the rest are listed under it |
+
+The action answers at once (`started`, `reason`: `busy`, `conversation_id`); the assistant's answer comes as a
+notice of kind `prompt`. It may answer `[quiet]` to say nothing. The bridge's own skill `speaking-up` tells the
+assistant how this works.
+
+```yaml
+# A heartbeat at 8, 12:30 and 18, when nobody is talking to the assistant
+triggers:
+  - trigger: time
+    at: ["08:00:00", "12:30:00", "18:00:00"]
+actions:
+  - action: pi_agent.run_prompt
+    data: { file: HEARTBEAT.md, title: Heartbeat, only_if_idle: true }
+```
+
+### Tracing hamsters, and timing in the logs
+
+Every hamster job is traced from the moment it is sent until it is done or squashed, with its `job_id` on every
+event:
+
+| Event | When | Data |
+|-------|------|------|
+| `pi_agent_hamster_started` | always | `job_id`, `type`, `task`, `model`, `models`, `tools`, `waited_ms`, `conversation_id` / `session_key` of the conversation that sent it |
+| `pi_agent_hamster_step` | debug on | `job_id`, `type`, `n`, `t_ms` (since it started), `kind`: `task` (with `system`), `assistant` (`text`, `thinking`, `tool_calls`, `model`, `ms`, `tokens_in`, `tokens_out`, `cost`, `stop`), `tool` (`name`, `args`, `result`, `failed`, `ms`), `note`, `squash`, `model_failed`, `images` |
+| `pi_agent_hamster_done` | always | `job_id`, `type`, `status` (done, failed, cancelled, lost), `model`, `total_ms`, `run_ms`, `turns`, `steps`, `tokens_in`, `tokens_out`, `cost`, `result`, `error`, `files`, `session_file` |
+
+"Debug on" is the *Debug mode* option or Home Assistant's *Enable debug logging* for the integration. All three
+show in the logbook ("Hamster news: done after 41.2s (job 1a2b3c4d, 3 turns, ...)") and in the log
+(`custom_components.pi_agent.hamsters`). Texts are cut at a few thousand characters; the whole run is in pi's session
+file (`session_file`). The notice that follows (`pi_agent_notice`, kind `hamster`) has the job id as `ref`.
+
+The bridge's log has a UTC timestamp on every line, and a line for each turn (`<session key>: turn done: total
+3.10s, first text 1.20s, model 1: ...; tool ...`), background task (with its task id), prompt run (started, done in),
+and hamster event (`hamster news#1a2b3c4d +3.2s tool ollama_web_search 0.8s: ...`): `docker logs -f pi-va-bridge`.
+
 ### Who is speaking (voice labels)
 
 With a speech-to-text that labels who said what (`[Name] ` for a known voice, `[unknown voice <4 hex>] ` for one
@@ -301,6 +381,7 @@ refreshes stop.
 | `speakerIdUrl` | `PI_BRIDGE_SPEAKER_ID_URL` | (none) | Base URL of the speaker recognition service: the voice tools |
 | `speakerIdToken` | `PI_BRIDGE_SPEAKER_ID_TOKEN` | (none) | Bearer token for it, if it has one |
 | `voiceAskAgainDays` | `PI_BRIDGE_VOICE_ASK_AGAIN_DAYS` | 30 | An unknown voice that was asked who it is (and did not say) is asked again after this many days. When it was asked is kept by the speaker recognition service (`POST speakers/asked`), so it survives restarts; the assistant is also told when it has heard a voice before |
+| `messages` | `PI_BRIDGE_MESSAGES` | true | The `send_message` tool (messages passed on, see *Notices*) |
 | `history` | `PI_BRIDGE_HISTORY` | true | Past conversations: the `conversation_search`, `conversation_read` and `conversation_delete` tools (delete only when asked, for good) |
 | `conversationKeepDays` | `PI_BRIDGE_CONVERSATION_KEEP_DAYS` | 30 | Saved conversations (pi's session files) are deleted after this many days without a change; 0 keeps them |
 | `autostart` | `PI_BRIDGE_AUTOSTART` | false | Start with interactive pi |
@@ -348,6 +429,8 @@ All requests need `Authorization: Bearer <token>`.
   - `{"t":"error","message":…}`
   - `{"t":"done"}`
 - `POST /v1/abort` takes `{session_key}`.
+- `POST /v1/prompt` takes `{text | file, only_if_idle?, person?, title?, language?, data?}` and returns `{started, reason?,
+  conversation_id?}` at once; the answer is a notice of kind `prompt` (see *Prompts run by automations*).
 - `POST /v1/turn-check` takes `{text, silence_ms}` and returns `{complete: probability}`: has the speaker finished?
   For a turn detection service, asked while a satellite still listens. Uses the noise filter's classifier (Jev with a
   TypeSafe key); 404 without one.
@@ -362,8 +445,11 @@ All requests need `Authorization: Bearer <token>`.
   interrupted. The next request (within a minute) gets a note in front: who interrupted, what they said, and where
   the answer was cut off.
 - `GET /v1/tasks/<task_id>` returns `{task_id, state: running|done|failed, seconds, tool?, text?, error?}` (404 if unknown).
-- `GET /v1/events?since=<id>` streams NDJSON `task_done` / `task_failed` events (with
-  `satellite_id`, `text`, `error`) and pings every 15 s.
+- `GET /v1/events?since=<id>` streams NDJSON events and pings every 15 s: `task_done` / `task_failed` (with
+  `satellite_id`, `text`, `error`, `person`, `quiet_s`, `open_conversation_id`), `wakeup`, and `notice` (`kind`
+  `hamster`, `prompt` or `message`; the fields are those of `pi_agent_notice` above), and `hamster` (`phase` `started`
+  or `done`, the fields of the `pi_agent_hamster_*` events). With `&detail=1` also the hamsters' steps (`phase`
+  `step`): live only, without an id, not replayed.
 
 ## Development
 

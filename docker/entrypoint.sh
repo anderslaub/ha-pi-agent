@@ -46,6 +46,15 @@ if ! grep -q '/opt/va-bridge' "$SETTINGS" 2>/dev/null; then
   pi install /opt/va-bridge >/dev/null && echo "[entrypoint] installed the va-bridge pi package"
 fi
 
+# The hamsters (background helpers): in pi's packages unless PI_HAMSTERS=0
+if [ "${PI_HAMSTERS:-1}" != 0 ]; then
+  if ! grep -q '/opt/pi-hamsters' "$SETTINGS" 2>/dev/null; then
+    pi install /opt/pi-hamsters >/dev/null && echo "[entrypoint] installed the hamsters pi package"
+  fi
+elif grep -q '/opt/pi-hamsters' "$SETTINGS" 2>/dev/null; then
+  pi remove /opt/pi-hamsters >/dev/null && echo "[entrypoint] removed the hamsters pi package (PI_HAMSTERS=0)"
+fi
+
 # Extra pi packages, e.g. PI_PACKAGES="npm:pi-web-access git:github.com/user/repo"
 # npm 12 skips the install scripts (postinstall, ...) of packages it was not told to trust. The npm packages
 # in PI_PACKAGES are trusted; PI_ALLOW_SCRIPTS adds more, comma separated (e.g. dependencies that need theirs).

@@ -20,6 +20,10 @@ export interface Wakeup {
   satellite_id?: string | null;
   device_id?: string | null;
   language?: string;
+  /** the conversation it was set in ("conversation:<id>"): the wake-up continues it when it can */
+  conversation_key?: string;
+  /** who that conversation was with */
+  person?: string;
 }
 
 /** A wake-up the bridge was not running for is still done this late, else dropped */

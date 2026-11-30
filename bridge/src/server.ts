@@ -5,6 +5,7 @@
  *   GET  /v1/health                 -> bridge/pi info
  *   POST /v1/turn                   -> run one conversation turn, streams NDJSON events back
  *   POST /v1/abort                  -> abort whatever a session is doing
+ *   POST /v1/prompt                 -> run a prompt in a new conversation in the background (runprompt.ts)
  *   GET  /v1/tasks/<task_id>        -> status of a background task (running / done / failed)
  *   GET  /v1/events?since=<id>      -> long-lived NDJSON stream of background task results
  *
@@ -66,8 +67,14 @@ import {
   writeNote,
 } from "./memory.ts";
 import { describeWakeup, MAX_LATE_MS, WakeupStore } from "./wakeups.ts";
+import { MessageStore, newConversationId, openableId, passedOnNote, personOf, quietSeconds } from "./notices.ts";
+import type { Notice } from "./notices.ts";
+import { promptText, saysNothing, wrapPrompt } from "./runprompt.ts";
+import type { RunPromptRequest } from "./runprompt.ts";
 import type { Wakeup } from "./wakeups.ts";
-import { TurnTiming } from "./timing.ts";
+import { TurnTiming, timingLine } from "./timing.ts";
+import { hamsterLogLine, isDetail } from "./hamstertrace.ts";
+import type { HamsterTraceEvent } from "./hamstertrace.ts";
 import { Gate, sameRequest } from "./speculation.ts";
 import type { VoicePart } from "./voices.ts";
 import { filterVoices, LABELS_EXPLAINED, speakerKind, unknownSpeakerNote, VoiceAsker, VoiceIndexClient } from "./voices.ts";
@@ -85,12 +92,15 @@ const WAKEUP_TOOLS = ["wakeup_set", "wakeup_list", "wakeup_cancel"];
 const VOICE_TOOLS = ["voice_learn", "voice_forget", "voice_list"];
 const HISTORY_TOOLS = ["conversation_search", "conversation_read", "conversation_delete"];
 const LISTEN_TOOLS = ["not_for_me"];
+const MESSAGE_TOOLS = ["send_message"];
 /**
  * After pi stops an answer, the model server only notices the closed connection a moment later (llama.cpp: about
  * 10 ms). A new request sent before that finds the conversation's slot still busy and goes to another one, which
  * has none of the conversation cached: the whole prompt is read again (15 s for 10k tokens on a local model).
  */
 export const ABORT_SETTLE_MS = 150;
+/** a conversation with a request this recent is going on (runPrompt's only_if_idle) */
+const ACTIVE_MS = 60_000;
 /** pi's saved conversations (session files, one folder per working directory) */
 const sessionsDir = () => path.join(getAgentDir(), "sessions");
 const warmupFile = () => path.join(getAgentDir(), "va-bridge-warmup.json");
@@ -110,16 +120,18 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.8.4";
+export const BRIDGE_VERSION = "0.9.0";
 
 export interface Logger {
   info(msg: string): void;
   error(msg: string, err?: unknown): void;
 }
 
+/** Every line with its time (to the millisecond, UTC), so a trace can be followed and timed */
+const stamp = () => new Date().toISOString();
 export const consoleLogger: Logger = {
-  info: (m) => console.log(`[pi-bridge] ${m}`),
-  error: (m, e) => console.error(`[pi-bridge] ${m}`, e ?? ""),
+  info: (m) => console.log(`${stamp()} [pi-bridge] ${m}`),
+  error: (m, e) => console.error(`${stamp()} [pi-bridge] ${m}`, e ?? ""),
 };
 
 // ---------------------------------------------------------------------------------------------- events
@@ -133,23 +145,27 @@ interface BridgeEvent {
 class EventLog {
   private events: BridgeEvent[] = [];
   private nextId = 1;
-  private listeners = new Set<http.ServerResponse>();
+  /** each listener, and whether it wants the details (hamster steps) */
+  private listeners = new Map<http.ServerResponse, boolean>();
 
   get lastId(): number {
     return this.nextId - 1;
   }
 
-  publish(ev: BridgeEvent): void {
-    ev.id = this.nextId++;
-    this.events.push(ev);
-    if (this.events.length > 200) this.events.shift();
+  /** A detail (a hamster's step) has no id and is not kept: only listeners that asked for details get it, live */
+  publish(ev: BridgeEvent, detail = false): void {
+    if (!detail) {
+      ev.id = this.nextId++;
+      this.events.push(ev);
+      if (this.events.length > 200) this.events.shift();
+    }
     const line = `${JSON.stringify(ev)}\n`;
-    for (const l of this.listeners) l.write(line);
+    for (const [l, wantsDetail] of this.listeners) if (!detail || wantsDetail) l.write(line);
   }
 
-  attach(res: http.ServerResponse, since: number): void {
+  attach(res: http.ServerResponse, since: number, detail = false): void {
     for (const ev of this.events) if ((ev.id ?? 0) > since) res.write(`${JSON.stringify(ev)}\n`);
-    this.listeners.add(res);
+    this.listeners.set(res, detail);
     const ping = setInterval(() => res.write(`${JSON.stringify({ t: "ping", last_id: this.lastId })}\n`), 15_000);
     res.on("close", () => {
       clearInterval(ping);
@@ -253,6 +269,23 @@ interface Entry {
   device_id?: string | null;
   /** the voice that spoke the request being answered (from Home Assistant's transcript): only it can be named */
   speaking?: VoicePart;
+  /** who the conversation is with: the Home Assistant user, else the voice known by name (notices.ts personOf) */
+  person?: string;
+  /** when the last request came (for notices: how long the conversation has been quiet) */
+  lastRequest?: number;
+  /** the conversation id that opens this session again (openableId, or a new one for sessions of their own) */
+  openId?: string;
+}
+
+/** A finished job as the pi-hamsters package hands it over (its documented API) */
+interface HamsterJob {
+  id: string;
+  type: string;
+  task: string;
+  status: string;
+  result?: string;
+  error?: string;
+  origin?: { sessionId?: string; sessionFile?: string };
 }
 
 /** pi's own SYSTEM.md that replaces its base prompt, if any (project before global, like pi) */
@@ -319,6 +352,12 @@ export class Bridge {
   private ticker: NodeJS.Timeout;
   private expirer: NodeJS.Timeout;
   readonly wakeups: WakeupStore;
+  /** messages passed on (send_message), until the receiver answers */
+  private messages: MessageStore;
+  /** listening to the hamsters (pi-hamsters) for finished jobs */
+  private hamstersHooked = false;
+  /** pi session id -> the key of its conversation (whose hamster it is) */
+  private sessionKeys = new Map<string, string>();
   /** an answer started early on a turn detection service's word (POST /v1/prepare) */
   private early?: Early;
   /** the last interruption (from a turn detection service), for the next request within a minute */
@@ -352,6 +391,7 @@ export class Bridge {
     }
     this.wakeups = new WakeupStore(path.join(getAgentDir(), "va-bridge-wakeups.json"));
     this.conversationFiles = new ConversationFiles(path.join(getAgentDir(), "va-bridge-conversations.json"));
+    this.messages = new MessageStore(path.join(getAgentDir(), "va-bridge-messages.json"));
     if (cfg.speakerIdUrl) {
       this.voices = new VoiceIndexClient(cfg.speakerIdUrl, cfg.speakerIdToken);
       this.asker = new VoiceAsker(this.voices, cfg.voiceAskAgainDays * 86_400_000);
@@ -572,6 +612,9 @@ export class Bridge {
             ? [{ name: "va-bridge-history", hidden: true, factory: (pi: any) => this.registerHistoryTools(pi, holder) }]
             : []),
           { name: "va-bridge-listen", hidden: true, factory: (pi: any) => this.registerListenTools(pi, holder) },
+          ...(this.cfg.messages
+            ? [{ name: "va-bridge-messages", hidden: true, factory: (pi: any) => this.registerMessageTools(pi, holder) }]
+            : []),
           {
             // an early answer (POST /v1/prepare) does nothing until a request adopts it: its tool calls wait
             name: "va-bridge-early",
@@ -598,6 +641,17 @@ export class Bridge {
     }
     // a conversation the bridge let go of (quiet for a while, or a restart) continues in its saved session
     const resumeFile = ConversationFiles.resumable(key) ? this.conversationFiles.get(key) : undefined;
+    // the same session open under another id (notices.ts openableId): let go of it first, never two writers
+    if (resumeFile) {
+      for (const [other, p] of this.entries) {
+        if (other === key) continue;
+        const e = await p.catch(() => undefined);
+        if (e?.session.sessionFile === resumeFile) {
+          if (e.run) throw new Error("this conversation is busy under another id");
+          this.dispose(other, e);
+        }
+      }
+    }
     let sessionManager: SessionManager;
     if (key === WARMUP_KEY) {
       sessionManager = SessionManager.inMemory(cwd); // the warm-up session leaves no history behind
@@ -625,6 +679,7 @@ export class Bridge {
               ...(this.voices ? VOICE_TOOLS : []),
               ...(this.cfg.history ? HISTORY_TOOLS : []),
               ...LISTEN_TOOLS,
+              ...(this.cfg.messages ? MESSAGE_TOOLS : []),
             ],
           }
         : {}),
@@ -648,6 +703,8 @@ export class Bridge {
       device_id: req.device_id,
     };
     holder.entry = entry;
+    this.sessionKeys.set(session.sessionId, key);
+    if (this.sessionKeys.size > 500) this.sessionKeys.delete(this.sessionKeys.keys().next().value!);
     session.subscribe((event) => this.onEvent(entry, event as never));
     this.log.info(
       `session ${session.sessionId} for ${key}${resumed ? " (continued)" : ""} (cwd ${cwd}, system prompt ${section.path ?? "built-in"})`,
@@ -666,17 +723,27 @@ export class Bridge {
     }
     const p = this.create(key, req);
     this.entries.set(key, p);
-    p.catch(() => this.entries.delete(key));
+    p.then(() => this.hookHamsters()).catch(() => this.entries.delete(key));
     return p;
   }
 
   private dispose(key: string, e: Entry): void {
     this.entries.delete(key);
-    try {
-      e.session.dispose();
-    } catch (err) {
-      this.log.error("dispose failed", err);
-    }
+    // its extensions hear session_shutdown first: MCP closes its connections
+    const runner = (e.session as { extensionRunner?: any }).extensionRunner;
+    const shutdown: Promise<unknown> = runner?.hasHandlers?.("session_shutdown")
+      ? Promise.race([
+          Promise.resolve(runner.emit({ type: "session_shutdown", reason: "quit" })),
+          new Promise((r) => setTimeout(r, 5000).unref()),
+        ]).catch(() => undefined)
+      : Promise.resolve();
+    void shutdown.then(() => {
+      try {
+        e.session.dispose();
+      } catch (err) {
+        this.log.error("dispose failed", err);
+      }
+    });
   }
 
   private async reap(): Promise<void> {
@@ -786,6 +853,8 @@ ${text}`;
           satellite_id: e?.run?.meta.satellite_id ?? e?.satellite_id,
           device_id: e?.run?.meta.device_id ?? e?.device_id,
           language: e?.language,
+          conversation_key: e?.key.startsWith("conversation:") ? e.key : undefined,
+          person: e?.person,
         });
         this.log.info(`wake-up set for ${describeWakeup(w, tz)}`);
         const where = w.satellite_id || w.device_id ? "on this device" : "as a notification (no voice device here)";
@@ -823,6 +892,222 @@ ${text}`;
    * or none, and the voice device listens a few seconds more: someone it knows gets through, anything else ends
    * the conversation quietly (the same as noise screening after a wake word, screen.ts).
    */
+  // ------------------------------------------------------------------------------------------ own turns
+
+  /**
+   * A turn the assistant takes by itself (a hamster finished, a prompt run from outside): in that session, once it is free,
+   * with the language and instructions of the last request. What it said, made fit to be spoken.
+   */
+  private async ownTurn(
+    key: string,
+    prompt: string,
+    opts: { language?: string } = {},
+  ): Promise<{ entry: Entry; speech: string; display: string }> {
+    let last: Pick<TurnRequest, "language" | "instructions"> = {};
+    try {
+      last = JSON.parse(fs.readFileSync(warmupFile(), "utf8"));
+    } catch {
+      // no turn yet since the first start
+    }
+    const entry = await this.entry(key, { language: opts.language ?? last.language, instructions: last.instructions });
+    // someone is talking in it: after that
+    for (let i = 0; entry.run && i < 600; i++) await new Promise((r) => setTimeout(r, 500));
+    entry.started ??= Date.now();
+    await entry.session.prompt(this.decorate(entry, prompt), { expandPromptTemplates: false });
+    await entry.session.waitForIdle();
+    entry.lastUsed = Date.now();
+    entry.turns++;
+    const lastMsg = entry.session.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string };
+    if (lastMsg?.role === "assistant" && (lastMsg.stopReason === "error" || lastMsg.stopReason === "aborted")) {
+      throw new Error(lastMsg.errorMessage || lastMsg.stopReason);
+    }
+    const display = assistantText(lastMsg as never).trim();
+    return { entry, speech: toSpeech(display), display };
+  }
+
+  /** The hamsters (the pi-hamsters package, when loaded): a finished job wakes the assistant where it was sent */
+  private hookHamsters(): void {
+    if (this.hamstersHooked) return;
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("pi-hamsters")];
+    if (typeof api?.onFinished !== "function") return;
+    this.hamstersHooked = true;
+    if (typeof api.onEvent === "function") {
+      api.onEvent((ev: HamsterTraceEvent) => {
+        const origin = typeof ev.origin_session_id === "string" ? ev.origin_session_id : undefined;
+        const key = origin ? this.sessionKeys.get(origin) : undefined;
+        this.log.info(hamsterLogLine(ev, ev.phase === "started" ? key : undefined));
+        this.events.publish(
+          {
+            t: "hamster",
+            ...ev,
+            ...(key ? { session_key: key } : {}),
+            ...(key?.startsWith("conversation:") ? { conversation_id: key.slice("conversation:".length) } : {}),
+          },
+          isDetail(ev),
+        );
+      });
+    }
+    api.onFinished((job: HamsterJob) =>
+      this.onHamster(job).catch((err) => this.log.error(`hamster ${job.id}: the assistant wasn't woken: ${(err as Error).message}`)),
+    );
+    this.log.info("hamsters: finished jobs wake the assistant");
+  }
+
+  private async onHamster(job: HamsterJob): Promise<void> {
+    // the conversation that sent it: open now, or saved (it continues from disk); else a session of its own
+    let key: string | undefined;
+    for (const [k, p] of this.entries) {
+      const e = await p.catch(() => undefined);
+      if (e && job.origin?.sessionId && e.session.sessionId === job.origin.sessionId) {
+        key = k;
+        break;
+      }
+    }
+    if (!key && job.origin?.sessionFile) key = this.conversationFiles.keyFor(job.origin.sessionFile);
+    key ??= `hamster:${job.id}`;
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("pi-hamsters")];
+    const report: string =
+      typeof api?.describe === "function"
+        ? api.describe(job)
+        : `[Hamster ${job.type}, job ${job.id}: ${job.status}]\nTask: ${job.task}\n${job.result ?? job.error ?? ""}`;
+    const prompt =
+      `${report}\n\n` +
+      (job.status === "done"
+        ? "Do what the report above asks; otherwise tell whoever sent it what came of it, briefly. "
+        : "It didn't finish: say so briefly, and offer to try again if it still matters. ") +
+      "If nobody needs to hear it, answer exactly [quiet].";
+    const t0 = Date.now();
+    const { entry, speech, display } = await this.ownTurn(key, prompt);
+    this.log.info(`hamster ${job.type}#${job.id} (${job.status}) reported to ${key} in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${speech || "(nothing)"}`);
+    if (saysNothing(speech)) return;
+    this.publishNotice({
+      kind: "hamster",
+      text: speech,
+      ...(display !== speech ? { display } : {}),
+      ref: job.id,
+      note: job.type,
+      session_key: key,
+      session_id: entry.session.sessionId,
+      conversation_id: key.startsWith("conversation:") ? key.slice("conversation:".length) : undefined,
+      open_conversation_id: this.openId(entry),
+      satellite_id: entry.satellite_id,
+      device_id: entry.device_id,
+      person: entry.person,
+      quiet_s: quietSeconds(entry.lastRequest),
+    });
+  }
+
+  // ------------------------------------------------------------------------------------------ prompts from outside
+
+  /** Whether a conversation is going on: a turn running, or a request in the last minute */
+  async busy(now = Date.now()): Promise<boolean> {
+    for (const p of this.entries.values()) {
+      const e = await p.catch(() => undefined);
+      if (!e || e.key === WARMUP_KEY) continue;
+      if (e.run || e.session.isStreaming || (e.lastRequest !== undefined && now - e.lastRequest < ACTIVE_MS)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * A prompt run from outside (runprompt.ts): in a new conversation of its own, in the background. What the
+   * assistant answers becomes a notice of kind `prompt` (nothing when it answers [quiet]).
+   */
+  async runPrompt(req: RunPromptRequest): Promise<{ started: boolean; reason?: string; conversation_id?: string }> {
+    const text = promptText(this.cfg.cwd, req);
+    if (req.only_if_idle && (await this.busy())) return { started: false, reason: "busy" };
+    const person = req.person?.trim() || undefined;
+    const title = req.title?.trim() || undefined;
+    const id = newConversationId("run");
+    const key = `conversation:${id}`;
+    const wrapped = wrapPrompt(text, { person, title });
+    const t0 = Date.now();
+    this.log.info(`prompt ${title ?? id} started in ${key} (${person ?? "self"}${req.file ? `, file ${req.file}` : ""}): "${text.slice(0, 100)}"`);
+    void (async () => {
+      const { entry, speech, display } = await this.ownTurn(key, wrapped, { language: req.language });
+      if (person) entry.person = person;
+      this.log.info(`prompt ${title ?? id} done in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${speech || "(nothing)"}`);
+      if (saysNothing(speech)) return;
+      this.publishNotice({
+        kind: "prompt",
+        text: speech,
+        ...(display !== speech ? { display } : {}),
+        title,
+        prompt: req.file ? undefined : text.slice(0, 2000),
+        started_by: person ? "person" : "self",
+        person,
+        session_key: key,
+        session_id: entry.session.sessionId,
+        conversation_id: id,
+        open_conversation_id: this.openId(entry),
+      });
+    })().catch((err) => this.log.error(`prompt ${title ?? id} failed: ${(err as Error).message}`));
+    return { started: true, conversation_id: id };
+  }
+
+  // ------------------------------------------------------------------------------------------ notices
+
+  /**
+   * The conversation id that opens this session again from Home Assistant (notices.ts openableId): its own when
+   * Home Assistant keeps it, else a new one mapped to the same session file. Undefined while nothing is saved.
+   */
+  private openId(entry: Entry): string | undefined {
+    if (entry.openId) return entry.openId;
+    const file = entry.session.sessionFile;
+    if (!file || entry.key === WARMUP_KEY || !fs.existsSync(file)) return undefined;
+    const cid = entry.key.startsWith("conversation:") ? entry.key.slice("conversation:".length) : undefined;
+    const id = cid ? openableId(cid) : newConversationId(entry.key.split(":")[0] || "s");
+    if (id !== cid) this.conversationFiles.set(`conversation:${id}`, file);
+    entry.openId = id;
+    return id;
+  }
+
+  /** Something the assistant says by itself, for Home Assistant to deliver (notices.ts) */
+  publishNotice(n: Omit<Notice, "t">): void {
+    this.events.publish({ t: "notice", ...n });
+    this.log.info(`notice (${n.kind}${n.to ? ` to ${n.to}` : n.person ? `, ${n.person}` : ""}): ${n.text}`);
+  }
+
+  private registerMessageTools(pi: any, holder: { entry?: Entry }): void {
+    const text = (t: string) => ({ content: [{ type: "text", text: t }], details: {} });
+    pi.registerTool({
+      name: "send_message",
+      label: "Pass a message on",
+      description:
+        "Pass a message on to someone in the household who isn't here (by name): they get a notification that " +
+        "opens a new conversation with you holding the message, and can answer you there. Use it when asked to " +
+        "tell, ask or remind someone. Write the message as you would say it to them, saying who it is from.",
+      promptSnippet: "Pass a message on to someone who isn't here (they get a notification)",
+      parameters: {
+        type: "object",
+        properties: {
+          to: { type: "string", description: "Who it is for: their name" },
+          message: { type: "string", description: "What they get, in your words to them" },
+        },
+        required: ["to", "message"],
+      },
+      execute: async (_id: string, params: { to: string; message: string }) => {
+        const to = String(params.to ?? "").trim();
+        const message = String(params.message ?? "").trim();
+        if (!to || !message) return text("Say who it is for and what to tell them.");
+        const cid = newConversationId("msg");
+        const from = holder.entry?.person;
+        this.messages.add(cid, { to, from, text: message, created: Date.now() });
+        this.publishNotice({
+          kind: "message",
+          text: message,
+          to,
+          from,
+          person: to,
+          conversation_id: cid,
+          open_conversation_id: cid,
+          session_key: `conversation:${cid}`,
+        });
+        return text(`Sent to ${to} as a notification. If ${to} answers, that is in a conversation of its own with you.`);
+      },
+    });
+  }
+
   private registerListenTools(pi: any, holder: { entry?: Entry }): void {
     pi.registerTool({
       name: "not_for_me",
@@ -1071,7 +1356,13 @@ ${text}`;
 
   /** A short turn of its own for a due wake-up; the reply goes out on the event stream for Home Assistant */
   private async fireWakeup(w: Wakeup): Promise<void> {
-    const key = `wakeup:${w.id}`;
+    // in the conversation it was set in, when that is free (resumed from disk if let go); else a session of its own
+    let key = `wakeup:${w.id}`;
+    if (w.conversation_key) {
+      const live = this.entries.get(w.conversation_key);
+      const e = live ? await live.catch(() => undefined) : undefined;
+      if (e ? !e.run : this.conversationFiles.get(w.conversation_key)) key = w.conversation_key;
+    }
     const tz = this.tz;
     let last: Pick<TurnRequest, "language" | "instructions"> = {};
     try {
@@ -1106,19 +1397,32 @@ ${text}`;
       const speech = toSpeech(assistantText(lastMsg as never));
       if (!speech) throw new Error("no reply");
       this.log.info(`wake-up ${w.id}: ${speech}`);
+      entry.person ??= w.person;
       this.events.publish({
         t: "wakeup",
         wakeup_id: w.id,
         satellite_id: w.satellite_id,
         device_id: w.device_id,
         session_id: entry.session.sessionId,
+        session_key: key,
+        conversation_id: key.startsWith("conversation:") ? key.slice("conversation:".length) : undefined,
+        open_conversation_id: this.openId(entry),
+        person: entry.person,
         note: w.note,
         text: speech,
       });
     } catch (err) {
       this.log.error(`wake-up ${w.id} failed: ${(err as Error).message}`);
       // still say something: the note itself
-      this.events.publish({ t: "wakeup", wakeup_id: w.id, satellite_id: w.satellite_id, device_id: w.device_id, note: w.note, text: w.note });
+      this.events.publish({
+        t: "wakeup",
+        wakeup_id: w.id,
+        satellite_id: w.satellite_id,
+        device_id: w.device_id,
+        person: w.person,
+        note: w.note,
+        text: w.note,
+      });
     }
   }
 
@@ -1352,8 +1656,11 @@ ${text}`;
       return;
     }
     entry.lastUsed = Date.now();
+    entry.lastRequest = Date.now();
     entry.speaking = filterVoices(text).speaker;
+    entry.person = personOf(req.user?.name, entry.speaking?.name, entry.person);
     timing.session_ready = timing.now();
+    this.log.info(`${key}: turn${entry.person ? ` (${entry.person})` : ""}: "${text.slice(0, 100)}"`);
 
     // Speaker labels from the speech-to-text: background voices out, "who is speaking?" for an unknown voice
     let prompt = text;
@@ -1395,6 +1702,12 @@ ${text}`;
       // who is writing (or talking on their phone): the assistant can't tell that from the words
       const user = req.user?.name?.trim();
       if (user) prompt = `${userNote(user)} ${prompt}`;
+      // the first answer in the conversation of a message passed on: what was passed on, from whom
+      const passed = key.startsWith("conversation:") ? this.messages.take(key.slice("conversation:".length)) : undefined;
+      if (passed) {
+        const at = new Date(passed.created);
+        prompt = `${passedOnNote(passed, `${dayLabel(at, this.tz)} ${hhmm(at, this.tz)}`)} ${prompt}`;
+      }
       prompt = this.decorate(entry, prompt);
     }
     entry.started ??= Date.now();
@@ -1466,7 +1779,7 @@ ${text}`;
       });
       res.end();
       this.tasks.set(run.taskId, { task_id: run.taskId, session_key: key, state: "running", started, seconds: 0 });
-      this.log.info(`${key}: turn detached after ${Math.round((Date.now() - started) / 1000)}s`);
+      this.log.info(`${key}: turn detached after ${Math.round((Date.now() - started) / 1000)}s as background task ${run.taskId}`);
     };
     const taskTimeoutMs = Math.max(1, this.cfg.taskTimeoutMinutes) * 60_000;
     // Detach once the budget is used up, but never in the middle of a sentence that is being streamed
@@ -1530,6 +1843,7 @@ ${text}`;
       timing.done = timing.now();
       send({ t: "done", session_id: entry.session.sessionId, timing });
       res.end();
+      this.log.info(`${key}: turn ${error ? `failed (${error})` : "done"}: ${timingLine(timing)}`);
       return;
     }
     const speech = toSpeech(run.lastAssistant);
@@ -1539,6 +1853,10 @@ ${text}`;
       session_key: key,
       session_id: entry.session.sessionId,
       ...run.meta,
+      person: entry.person,
+      open_conversation_id: this.openId(entry),
+      // the request that started it counts: quiet since then, unless another one came meanwhile
+      quiet_s: quietSeconds(entry.lastRequest),
       text: error ? undefined : speech,
       error,
       seconds: Math.round((Date.now() - started) / 1000),
@@ -1550,7 +1868,8 @@ ${text}`;
       task.text = error ? undefined : speech;
       task.seconds = Math.round((Date.now() - started) / 1000);
     }
-    this.log.info(`${key}: background task ${error ? "failed" : "done"}`);
+    timing.done = timing.now();
+    this.log.info(`${key}: background task ${run.taskId} ${error ? `failed (${error})` : "done"}: ${timingLine(timing)}`);
   }
 
   /**
@@ -1828,6 +2147,14 @@ export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = co
         bridge.noteInterruption({ who: body.who ? String(body.who) : undefined, text: body.text, heard_part: body.heard_part ? String(body.heard_part) : undefined });
         return json(200, { ok: true });
       }
+      if (req.method === "POST" && url.pathname === "/v1/prompt") {
+        const body = await readJson(req);
+        try {
+          return json(200, await bridge.runPrompt(body));
+        } catch (err) {
+          return json(400, { error: (err as Error).message });
+        }
+      }
       if (req.method === "GET" && url.pathname.startsWith("/v1/tasks/")) {
         const task = bridge.task(decodeURIComponent(url.pathname.slice("/v1/tasks/".length)));
         return task ? json(200, task) : json(404, { error: "unknown task" });
@@ -1839,7 +2166,8 @@ export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = co
       if (req.method === "GET" && url.pathname === "/v1/events") {
         res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-cache" });
         const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : bridge.events.lastId;
-        bridge.events.attach(res, Number.isFinite(since) ? since : bridge.events.lastId);
+        const detail = ["1", "true"].includes(url.searchParams.get("detail") ?? "");
+        bridge.events.attach(res, Number.isFinite(since) ? since : bridge.events.lastId, detail);
         res.write(`${JSON.stringify({ t: "hello", last_id: bridge.events.lastId })}\n`);
         return;
       }

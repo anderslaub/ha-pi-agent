@@ -41,6 +41,13 @@ DEFAULT_OPTIONS: Final = {
 EVENT_TASK_STARTED: Final = "pi_agent_task_started"
 EVENT_TASK_FINISHED: Final = "pi_agent_task_finished"
 EVENT_WAKEUP: Final = "pi_agent_wakeup"
+# Everything the assistant says by itself (finished tasks, wake-ups, hamsters, prompts run by automations, messages passed on), in
+# one form, for an integration or automation that delivers it (see README: Notices)
+EVENT_NOTICE: Final = "pi_agent_notice"
+# A hamster's run (hamsters.py): started and done, correlated by job_id; every step in between with debug on
+EVENT_HAMSTER_STARTED: Final = "pi_agent_hamster_started"
+EVENT_HAMSTER_STEP: Final = "pi_agent_hamster_step"
+EVENT_HAMSTER_DONE: Final = "pi_agent_hamster_done"
 
 # assist_satellite's AssistSatelliteEntityFeature.START_CONVERSATION (importing it would load the TTS stack early)
 SATELLITE_START_CONVERSATION: Final = 2

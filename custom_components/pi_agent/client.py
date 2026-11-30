@@ -89,6 +89,26 @@ class PiBridgeClient:
         except (aiohttp.ClientError, TimeoutError) as err:
             raise BridgeError(f"Cannot reach the pi bridge: {err}") from err
 
+    async def run_prompt(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Run a prompt in a new conversation in the background: {started, reason?, conversation_id?}. The answer
+        comes later as a notice (kind "prompt") on the event stream."""
+        try:
+            async with self._session.post(
+                f"{self._url}/v1/prompt",
+                headers=self._headers,
+                json=request,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status == 400:
+                    body = await resp.json(content_type=None)
+                    raise BridgeError(str(body.get("error") or "the bridge refused the prompt"))
+                if resp.status == 404:
+                    raise BridgeError("this pi bridge can't run prompts: update it")
+                await self._check(resp)
+                return await resp.json()
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise BridgeError(f"Cannot reach the pi bridge: {err}") from err
+
     async def abort(self, session_key: str) -> None:
         """Abort what the agent is doing in a session."""
         try:
@@ -103,8 +123,9 @@ class PiBridgeClient:
             raise BridgeError(f"Cannot reach the pi bridge: {err}") from err
 
     async def events(self, since: int | None) -> AsyncIterator[dict[str, Any]]:
-        """Stream background task events (never ends unless the connection drops)."""
-        params = {} if since is None else {"since": str(since)}
+        """Stream background task events (never ends unless the connection drops). With the details: the hamsters'
+        steps (not kept by the bridge, sent live; hamsters.py decides whether they become events)."""
+        params = {"detail": "1"} if since is None else {"since": str(since), "detail": "1"}
         try:
             async with self._session.get(
                 f"{self._url}/v1/events",
