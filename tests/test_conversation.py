@@ -571,3 +571,29 @@ async def test_hamster_trace_events(hass: HomeAssistant, bridge, setup_entry, ca
     assert describe(done[0].data) == (
         "done after 3.0s (job j1, ran 3.0s, 2 turn(s), 1 step(s), 900→40 tokens): Cats."
     )
+
+
+async def test_speaker_ends_the_conversation(hass: HomeAssistant, bridge, setup_entry) -> None:
+    """The bridge's end check says the person is done: the reply is spoken, then the device stops listening."""
+    from homeassistant.helpers import device_registry as dr
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    esphome_entry = MockConfigEntry(domain="esphome", data={"device_name": "kattio-box-1"})
+    esphome_entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=esphome_entry.entry_id, identifiers={("esphome", "kattio")}
+    )
+    end = async_mock_service(hass, "esphome", "kattio_box_1_pi_agent_end")
+    dismiss = async_mock_service(hass, "esphome", "kattio_box_1_pi_agent_dismiss")
+
+    bridge.script = [{"t": "text", "d": "Sleep well."}, {"t": "done", "end": True}]
+    result = await _say(hass, "thanks, that was all, good night", device_id=device.id)
+    assert result.response.speech["plain"]["speech"] == "Sleep well."
+    assert result.continue_conversation is False
+    assert len(end) == 1
+    assert len(dismiss) == 0
+
+    # an ordinary answer does not end it
+    bridge.script = [{"t": "text", "d": "Sure."}, {"t": "done"}]
+    await _say(hass, "turn on the lights", device_id=device.id)
+    assert len(end) == 1

@@ -34,7 +34,7 @@ from .const import (
     NOISE_RETRY_SECONDS,
     SESSION_PER_DEVICE,
 )
-from .satellite import async_dismiss, async_listen, async_set_working, media_now
+from .satellite import async_dismiss, async_end, async_listen, async_set_working, media_now
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -219,6 +219,16 @@ class PiAgentConversationEntity(
         if not isinstance(chat_log.content[-1], conversation.AssistantContent):
             return _error_result(user_input, chat_log, "Sorry, pi did not answer.")
         result = conversation.async_get_result_from_chat_log(user_input, chat_log)
+        if turn.end:
+            # The person ended the conversation ("thanks, that's all"): the reply, then no more listening
+            used = await async_end(self.hass, user_input.satellite_id, user_input.device_id)
+            debug.log(
+                self.hass,
+                self.entry,
+                f"The speaker ended the conversation ({source}){f' (esphome.{used})' if used else ''}",
+            )
+            result.continue_conversation = False
+            return result
         if {**DEFAULT_OPTIONS, **self.entry.options}[CONF_CONVERSATION] and not turn.detached:
             # A conversation: the voice device listens again after every answer. Saying nothing ends it.
             result.continue_conversation = True
@@ -291,6 +301,8 @@ class PiAgentConversationEntity(
                 turn.bridge = event.get("timing") or {}
                 if kind == "done" and event.get("screened"):
                     turn.screened = str(event["screened"])
+                if kind == "done" and event.get("end"):
+                    turn.end = True
             if kind == "text":
                 if text := event.get("d"):
                     spoke = spoke or bool(text.strip())
@@ -347,6 +359,8 @@ class _Turn:
         self.reply: list[str] = []
         self.tools: list[str] = []
         self.detached = False
+        # the person ended the conversation (the bridge's end check): no more listening after this reply
+        self.end = False
         # noise filter verdict from the bridge: "noise" (a remark was made), "listen" (nothing said, listen on)
         # or "dismiss" (end quietly)
         self.screened: str | None = None

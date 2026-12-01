@@ -208,6 +208,35 @@ listen to them now.`),
   };
 }
 
+/**
+ * "Does the person want to end the conversation?" for a voice device that keeps listening after each answer: what
+ * they said (with their voice label) and what the assistant said before. Said casually counts ("thanks, that was
+ * all", "ok go back to sleep"); asking it to be quiet for a moment or to stop talking does not: they still talk.
+ */
+export function endContext(text: string, assistantSaid: string): ClassifierContext {
+  return {
+    state: {
+      situation: flat(`A voice assistant is in a spoken conversation and keeps listening after each of its answers.
+The person just said something (speech-to-text, labelled with who spoke). Decide whether they want the
+conversation to end, so the assistant stops listening after its reply.`),
+      assistant_said_before: assistantSaid.slice(-400) || "(nothing yet)",
+      person_said: text,
+    },
+    questions: {
+      end: {
+        type: "bool",
+        instructions: "Does the person want to end the conversation now, so the assistant stops listening?",
+        criteria: {
+          true: flat(`They are done: goodbye, good night, thanks that's all, that was it, never mind, go back to sleep,
+stop listening, leave me alone; also said casually or inside a longer sentence, in any language.`),
+          false: flat(`They still talk to it: a request, a question, a comment, an answer; or they ask it to stop
+talking, be quiet or wait for a moment (to say something else).`),
+        },
+      },
+    },
+  };
+}
+
 /** The note in front of the next request after an interruption, so the assistant knows where it was cut off */
 export function interruptionNote(n: { who?: string; text: string; heard_part?: string }): string {
   const heard = n.heard_part?.trim();

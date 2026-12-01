@@ -19,6 +19,9 @@ WORKING_ACTION = "pi_agent_working"
 LOADING_ACTION = "pi_agent_loading"
 # ... and this one (no variables) to end the conversation quietly: the noise filter decided it was the TV talking.
 DISMISS_ACTION = "pi_agent_dismiss"
+# ... and this one (no variables) to stop listening after the reply it is speaking: the person ended the
+# conversation (the bridge's end check). Without it on the device, pi_agent_dismiss is used.
+END_ACTION = "pi_agent_end"
 # ... and this one (no variables) to listen a few seconds more without saying anything first: the assistant heard
 # background noise and chose to stay quiet. Without it the conversation just ends.
 LISTEN_ACTION = "pi_agent_listen"
@@ -76,6 +79,21 @@ async def async_set_working(
 async def async_dismiss(hass: HomeAssistant, satellite_id: str | None, device_id: str | None) -> str | None:
     """Tell the satellite to end the conversation quietly (no more listening). Returns the action used."""
     if not (service := esphome_service(hass, satellite_id, device_id, DISMISS_ACTION)):
+        return None
+    try:
+        await hass.services.async_call("esphome", service, {}, blocking=True)
+    except Exception:  # noqa: BLE001
+        _LOGGER.warning("Could not call esphome.%s", service, exc_info=True)
+        return None
+    return service
+
+
+async def async_end(hass: HomeAssistant, satellite_id: str | None, device_id: str | None) -> str | None:
+    """Tell the satellite the conversation ends after the reply (no more listening). Returns the action used."""
+    service = esphome_service(hass, satellite_id, device_id, END_ACTION) or esphome_service(
+        hass, satellite_id, device_id, DISMISS_ACTION
+    )
+    if not service:
         return None
     try:
         await hass.services.async_call("esphome", service, {}, blocking=True)

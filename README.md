@@ -240,6 +240,13 @@ it never takes the model, and its cache, from them.
 `[Waiting for: hamster news (job 1a2b3c4d, running 40 s): "..."; ...]` (hamsters out, and this conversation's own
 answer still working in the background), so it never does a job again that a hamster is doing, or waits for one.
 
+**Ending a spoken conversation** is judged, not matched on words: for every request from a voice device, the
+bridge asks the noise filter's classifier (Jev) alongside the answer whether the person wants the conversation to
+end ("thanks, that's all", "ok, go back to sleep", in any words and language; asking it to stop talking or wait
+does not count). When it is sure (0.8), the turn's `done` event has `end: true`: the integration lets the reply
+play and stops the device listening (`continue_conversation` off, and the device's `pi_agent_end` action, or
+`pi_agent_dismiss` when it has none).
+
 **Long-term memory is only added to.** With a memory package such as pi-memory, `memory_write` with mode
 `overwrite` on the long-term memory, and writing or editing `memory/MEMORY.md` as a file, are refused (the model
 is told to append a correction instead): one bad call would make it forget everything it knows about the home.

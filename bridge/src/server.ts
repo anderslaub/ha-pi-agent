@@ -51,6 +51,7 @@ import {
   completeContext,
   interruptContext,
   interruptionNote,
+  endContext,
 } from "./screen.ts";
 import type { MediaNow, ScreenInput, ScreenPrevious, ScreenStage, ScreenVerdict } from "./screen.ts";
 import { SpeechFilter, toSpeech } from "./speech.ts";
@@ -121,7 +122,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.9.1";
+export const BRIDGE_VERSION = "0.9.2";
 
 export interface Logger {
   info(msg: string): void;
@@ -231,6 +232,9 @@ interface Run {
   /** tools working right now (a turn goes on in the background only while one does: guards.ts shouldDetach) */
   toolsRunning?: number;
 }
+
+/** How sure Jev must be that the person wants the conversation to end (endCheck) */
+export const END_THRESHOLD = 0.8;
 
 /** The voice label a transcript starts with ("[Anders] ..." -> "Anders"), "" for none */
 const firstLabel = (text: string) => /^\s*\[([^\]]{1,60})\]/.exec(text)?.[1].trim().toLowerCase() ?? "";
@@ -452,6 +456,13 @@ export class Bridge {
   async interruptCheck(text: string, assistantSaid: string): Promise<number | undefined> {
     const p = await this.askClassifier(interruptContext(text, assistantSaid), "interrupt");
     if (p !== undefined) this.log.info(`interrupt check: ${p.toFixed(2)}: "${text.slice(0, 80)}"`);
+    return p;
+  }
+
+  /** A voice conversation: does the person want it to end (they stop the device listening after the reply)? */
+  async endCheck(text: string, assistantSaid: string): Promise<number | undefined> {
+    const p = await this.askClassifier(endContext(text, assistantSaid), "end");
+    if (p !== undefined) this.log.info(`end check: ${p.toFixed(2)}: "${text.slice(0, 80)}"`);
     return p;
   }
 
@@ -1750,6 +1761,13 @@ ${text}`;
       }
     }
     const meta = { conversation_id: req.conversation_id, device_id: req.device_id, satellite_id: req.satellite_id };
+    // A voice device listens again after each answer: Jev judges, alongside the answer, whether the person wants
+    // the conversation to end (then the device stops listening after this reply)
+    let ending: Promise<number | undefined> = Promise.resolve(undefined);
+    if ((req.satellite_id || req.device_id) && heard.trim()) {
+      const before = [...entry.session.messages].reverse().find((m: any) => m.role === "assistant");
+      ending = this.endCheck(heard, before ? assistantText(before as never) : "").catch(() => undefined);
+    }
     const opening = Bridge.opening(entry, req.screen);
     entry.requests = (entry.requests ?? 0) + 1;
     if (!early) {
@@ -1902,8 +1920,11 @@ ${text}`;
       const rest = run.filter.flush();
       if (rest) send({ t: "text", d: rest });
       if (error) send({ t: "error", message: error });
+      const pEnd = await ending;
+      const end = pEnd !== undefined && pEnd >= END_THRESHOLD;
+      if (end) this.log.info(`${key}: the speaker ends the conversation (${pEnd.toFixed(2)})`);
       timing.done = timing.now();
-      send({ t: "done", session_id: entry.session.sessionId, timing });
+      send({ t: "done", session_id: entry.session.sessionId, timing, ...(end ? { end: true } : {}) });
       res.end();
       this.log.info(`${key}: turn ${error ? `failed (${error})` : "done"}: ${timingLine(timing)}`);
       return;
