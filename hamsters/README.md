@@ -21,6 +21,7 @@ tools: [ollama_web_search, ollama_web_fetch]                               # its
 max_turns: 16                                                              # default 20
 timeout_minutes: 6                                                         # default 10
 concurrency: 2                                                             # of this type at once, default 2
+seen: true                                                                 # mark links seen in earlier results
 result: |                                                                  # the form of its final answer
   At most 8 headlines, one line each.
 report: |                                                                  # the message the assistant gets
@@ -57,6 +58,11 @@ You are a news researcher ...   (the hamster's whole system prompt)
   `{result}`, `{files}` filled in (a line whose placeholders are all empty is left out). Use it to say what the
   assistant should do with the result ("read the headlines", "say the image is ready"). Without one: the type,
   task, result and files. A job that failed or was stopped is always reported plainly, with why.
+- **seen**: `seen: true` marks repeats: the links in a job's result are remembered for the type (in
+  `~/.pi/agent/hamster-seen/<type>.json`, forgotten after 30 days unseen), and an item whose link was in an
+  earlier result gets `(seen 2 times before, first 2026-11-30)` after that link, so the assistant knows it may
+  be old news. An item is a block of lines between empty lines, its link the first URL in it. Done by the
+  package after the job, not by the model.
 - **Its folder**: each job works in `<cwd>/hamster-work/<date>-<type>-<id>/` (its working directory). Files it
   makes there are listed with its result (paths relative to the assistant's working folder); an empty folder is
   removed.

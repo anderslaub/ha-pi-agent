@@ -17,6 +17,7 @@ import { describeJob, Runner, shared } from "./runner.ts";
 import { hamsterRuntime, MCP_TOOL, piExecute } from "./session.ts";
 import type { HamsterTool } from "./session.ts";
 import { loadTypes } from "./types.ts";
+import { markSeen } from "./seen.ts";
 import { WEB_TOOLS } from "./web.ts";
 
 export type { HamstersApi } from "./runner.ts";
@@ -58,6 +59,8 @@ function runner(cwd: string): Runner {
       () => loadTypes(typeDirs(cwd)),
       piExecute(HAMSTER_TOOLS, cwd),
     );
+    r.finishResult = (type, result) =>
+      type.seen ? markSeen(result, path.join(getAgentDir(), "hamster-seen", `${type.name}.json`)) : result;
     r.fallback = (job) => {
       const pi = job.origin.sessionId ? senders.get(job.origin.sessionId) : undefined;
       if (!pi) return false;

@@ -28,6 +28,8 @@ export interface HamsterType {
   result: string;
   /** the message the assistant gets when a job ends (placeholders: see REPORT_FIELDS); empty: the default */
   report: string;
+  /** mark items of its result whose link was in earlier results ("seen N times before": seen.ts) */
+  seen: boolean;
   prompt: string;
   file: string;
 }
@@ -80,6 +82,7 @@ export function parseType(file: string, text: string): HamsterType | string {
     concurrency: Math.round(positive(fm.concurrency, DEFAULTS.concurrency)),
     result: String(fm.result ?? "").trim(),
     report: String(fm.report ?? "").trim(),
+    seen: fm.seen === true || String(fm.seen).toLowerCase() === "true",
     prompt: body.trim(),
     file,
   };

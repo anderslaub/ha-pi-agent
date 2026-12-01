@@ -65,6 +65,8 @@ export class Runner implements HamstersApi {
   private tallies = new Map<string, Tally>();
   /** a job ended with no listener: handed to whoever sent it (set by the extension) */
   fallback?: (job: Job) => boolean;
+  /** a done job's result, changed before it is reported (set by the extension: "seen before" marks) */
+  finishResult?: (type: HamsterType, result: string) => string;
 
   readonly store: JobStore;
   private readonly loadTypes: () => TypesResult;
@@ -227,8 +229,15 @@ export class Runner implements HamstersApi {
           job.sessionFile = r.sessionFile ?? job.sessionFile;
           if (r.files?.length) job.files = r.files;
           if (ctl.signal.aborted) break;
-          const text = r.text.trim();
+          let text = r.text.trim();
           if (!text) throw new Error("it ended without a result");
+          if (this.finishResult) {
+            try {
+              text = this.finishResult(type, text);
+            } catch (err) {
+              console.error(`[hamsters] could not finish the result of job ${job.id}`, err);
+            }
+          }
           this.finish(job, "done", {
             result: r.cutOff ? `${text}\n(Stopped at its limit of ${type.maxTurns} turns: this may be incomplete.)` : text,
           });
