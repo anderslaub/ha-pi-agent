@@ -48,6 +48,15 @@ fi
 
 # The hamsters (background helpers): in pi's packages unless PI_HAMSTERS=0
 if [ "${PI_HAMSTERS:-1}" != 0 ]; then
+  # an empty hamster folder (docker/hamsters on the host) starts with the example types
+  HD="$HOME/.pi/agent/hamsters"
+  mkdir -p "$HD"
+  if [ -z "$(ls -A "$HD" 2>/dev/null)" ]; then
+    for f in /opt/pi-hamsters/examples/*.example.md; do
+      [ -e "$f" ] && cp "$f" "$HD/$(basename "$f" .example.md).md"
+    done
+    echo "[entrypoint] put the example hamster types in $HD"
+  fi
   if ! grep -q '/opt/pi-hamsters' "$SETTINGS" 2>/dev/null; then
     pi install /opt/pi-hamsters >/dev/null && echo "[entrypoint] installed the hamsters pi package"
   fi

@@ -116,6 +116,9 @@ docker compose up -d --build
 - **Local compose changes** (ports, extra volumes) go in `docker/compose.override.yaml` (git-ignored); docker
   compose merges it automatically.
 - **pi's state** (logins, settings, packages, session history) is kept in the `pi-agent` volume.
+- **Hamster types:** `HAMSTERS` (default `docker/hamsters`, git-ignored) is mounted as pi's hamster folder
+  (`~/.pi/agent/hamsters`), so your types and the ones the assistant breeds are plain files on the host. On the
+  first start it gets the examples (news, nerd, artist) when it is empty.
 - **Packages:** `PI_PACKAGES="npm:pi-web-access …"` installs extra pi packages on first start. npm 12 skips
   install scripts (postinstall) of packages it is not told to trust: those in `PI_PACKAGES` are trusted, and
   `PI_ALLOW_SCRIPTS` (comma separated) adds others, such as dependencies that need a build step.
