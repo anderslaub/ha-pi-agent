@@ -71,6 +71,7 @@ import { describeWakeup, MAX_LATE_MS, WakeupStore } from "./wakeups.ts";
 import { MessageStore, newConversationId, openableId, passedOnNote, personOf, quietSeconds } from "./notices.ts";
 import type { Notice } from "./notices.ts";
 import { promptText, saysNothing, wrapPrompt } from "./runprompt.ts";
+import { PeopleRouter, speechMs } from "./people.ts";
 import type { RunPromptRequest } from "./runprompt.ts";
 import type { Wakeup } from "./wakeups.ts";
 import { TurnTiming, timingLine } from "./timing.ts";
@@ -88,7 +89,7 @@ import { ConversationFiles } from "./resume.ts";
  * session, but the SDK does not export them, so load them from pi's own files. Settings that disable a
  * built-in ("-builtin:llama.cpp") still apply. Empty if a pi version moves them.
  */
-/** The language and instructions of the last real turn, for the startup warm-up (the prompt must match) */
+/** The session the startup warm-up runs in (the language of the last real turn: see rememberForWarmup) */
 const WARMUP_KEY = "__warmup__";
 const WAKEUP_TOOLS = ["wakeup_set", "wakeup_list", "wakeup_cancel"];
 const VOICE_TOOLS = ["voice_learn", "voice_forget", "voice_list"];
@@ -122,7 +123,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.9.2";
+export const BRIDGE_VERSION = "0.10.0";
 
 export interface Logger {
   info(msg: string): void;
@@ -272,8 +273,9 @@ interface Entry {
   /** when the conversation started, and who it was with (for the summary) */
   started?: number;
   device?: string | null;
-  /** the request that created it (language, instructions), for wake-ups set in it */
+  /** the request that created it (language, instructions), for wake-ups set in it and the first message */
   language?: string;
+  instructions?: string;
   satellite_id?: string | null;
   device_id?: string | null;
   /** the voice that spoke the request being answered (from Home Assistant's transcript): only it can be named */
@@ -367,6 +369,10 @@ export class Bridge {
   private hamstersHooked = false;
   /** pi session id -> the key of its conversation (whose hamster it is) */
   private sessionKeys = new Map<string, string>();
+  /** one conversation per person across voice devices */
+  private people = new PeopleRouter();
+  /** conversations with a turn being answered now (see running) */
+  private answering = new Set<string>();
   /** an answer started early on a turn detection service's word (POST /v1/prepare) */
   private early?: Early;
   /** the last interruption (from a turn detection service), for the next request within a minute */
@@ -595,7 +601,7 @@ export class Bridge {
     const cwd = req.cwd ? path.resolve(req.cwd.replace(/^~(?=$|\/)/, os.homedir())) : this.cfg.cwd;
     const agentDir = getAgentDir();
     fs.mkdirSync(cwd, { recursive: true });
-    const section = buildAssistantSection(cwd, agentDir, { language: req.language, instructions: req.instructions });
+    const section = buildAssistantSection(cwd, agentDir);
     // The assistant prompt replaces pi's base prompt (and pi's own SYSTEM.md). pi then leaves out its tools
     // list, so a hidden inline extension puts it back; it runs after your extensions and keeps their edits.
     const modelRuntime = await this.runtime();
@@ -722,6 +728,7 @@ export class Bridge {
       // a continued conversation already had the context block in its first message
       contextSent: resumed,
       language: req.language,
+      instructions: req.instructions?.trim() || undefined,
       satellite_id: req.satellite_id,
       device_id: req.device_id,
     };
@@ -784,7 +791,7 @@ export class Bridge {
   /** The text pi gets: the context block in front of a session's first message, the time in front of later ones */
   private decorate(entry: Entry, text: string): string {
     const now = new Date();
-    if (entry.contextSent || (!this.cfg.memory && !this.cfg.wakeups)) {
+    if (entry.contextSent || (!this.cfg.memory && !this.cfg.wakeups && !entry.language && !entry.instructions)) {
       return this.cfg.memory ? `${timePrefix(now, this.tz)} ${text}` : text;
     }
     entry.contextSent = true;
@@ -793,6 +800,8 @@ export class Bridge {
       tz: this.tz,
       note: this.cfg.memory ? readNote(this.cfg.memoryFile) : undefined,
       wakeups: this.cfg.wakeups ? this.wakeups.list().map((w) => describeWakeup(w, this.tz)) : undefined,
+      language: entry.language,
+      instructions: entry.instructions,
     });
     return `${block}
 
@@ -939,20 +948,20 @@ ${text}`;
 
   /**
    * A turn the assistant takes by itself (a hamster finished, a prompt run from outside): in that session, once it is free,
-   * with the language and instructions of the last request. What it said, made fit to be spoken.
+   * with the language of the last request. What it said, made fit to be spoken.
    */
   private async ownTurn(
     key: string,
     prompt: string,
     opts: { language?: string } = {},
   ): Promise<{ entry: Entry; speech: string; display: string }> {
-    let last: Pick<TurnRequest, "language" | "instructions"> = {};
+    let last: Pick<TurnRequest, "language"> = {};
     try {
       last = JSON.parse(fs.readFileSync(warmupFile(), "utf8"));
     } catch {
       // no turn yet since the first start
     }
-    const entry = await this.entry(key, { language: opts.language ?? last.language, instructions: last.instructions });
+    const entry = await this.entry(key, { language: opts.language ?? last.language });
     // one own turn at a time in a conversation (two hamsters back at once: one after the other)
     const before = entry.ownTurns ?? Promise.resolve();
     let release!: () => void;
@@ -1437,7 +1446,6 @@ ${text}`;
     try {
       const entry = await this.entry(key, {
         language: w.language ?? last.language,
-        instructions: last.instructions,
         satellite_id: w.satellite_id,
         device_id: w.device_id,
       });
@@ -1709,10 +1717,32 @@ ${text}`;
 
   async turn(req: TurnRequest, res: http.ServerResponse): Promise<void> {
     const text = (req.text ?? "").trim();
-    const key = req.session_key || req.conversation_id || "default";
+    let key = req.session_key || req.conversation_id || "default";
     res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-cache" });
     const send = (ev: BridgeEvent) => res.write(`${JSON.stringify(ev)}\n`);
     const timing = new TurnTiming();
+    // One conversation per person: a voice device's request goes to the speaker's conversation, which moves here
+    // once it has been quiet elsewhere; while it is active on another device, this device only overheard them
+    const device = req.satellite_id || req.device_id || undefined;
+    if (this.cfg.personSessions && device && key.startsWith("device:")) {
+      this.people.activeMs = this.cfg.activeSeconds * 1000;
+      const voices = filterVoices(text);
+      const person = personOf(req.user?.name, voices.speaker?.name);
+      const now = Date.now();
+      const route = this.people.route({ device, deviceKey: key, person, heard: voices.text, now, busy: (k) => this.running(k) });
+      if (route.kind === "elsewhere") {
+        this.log.info(
+          `${device}: ignored, ${route.why === "person" ? `${person} is talking on ${route.device}` : `${route.device} heard the same words`}: "${text.slice(0, 80)}"`,
+        );
+        timing.done = timing.now();
+        send({ t: "done", screened: "dismiss", timing });
+        res.end();
+        return;
+      }
+      if (route.moved) this.log.info(`${route.key}: conversation moves from ${route.moved} to ${device}`);
+      key = route.key;
+      this.people.taken(device, key, person, voices.text, now);
+    }
     if (validTimeZone(req.time_zone)) this.haTimeZone = req.time_zone;
     this.rememberForWarmup(req);
     this.lastMedia = { at: Date.now(), media: req.media };
@@ -1791,6 +1821,11 @@ ${text}`;
     }
     entry.started ??= Date.now();
     entry.device = req.satellite_id ?? req.device_id ?? entry.device;
+    if (key.startsWith("person:")) {
+      // the conversation follows the person: wake-ups and notices go to the device they talk on now
+      entry.satellite_id = req.satellite_id;
+      entry.device_id = req.device_id;
+    }
 
     // The answer before was cut off (someone interrupted it: Home Assistant dropped its request) and is still
     // being aborted: this request is what they said instead, so wait for that rather than queue behind it
@@ -1839,6 +1874,7 @@ ${text}`;
       run.gate!.open(true);
     }
     entry.run = run;
+    this.answering.add(key);
     const started = Date.now();
     const budgetMs = Math.max(2, req.budget_s ?? this.cfg.defaultBudgetS) * 1000;
 
@@ -1895,8 +1931,11 @@ ${text}`;
     }
     clearInterval(timer);
     entry.run = undefined;
+    this.answering.delete(key);
     entry.lastUsed = Date.now();
     entry.turns++;
+    // active on this device until the answer has been spoken
+    if (device) this.people.answered(device, key, Date.now() + speechMs(run.lastAssistant));
 
     const last = entry.session.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string };
     if (!error && last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
@@ -2068,23 +2107,17 @@ ${text}`;
   }
 
   /**
-   * One throwaway turn with the same system prompt and tools as real turns (language and Home Assistant's
-   * instructions from the last real turn), so the model server has that long prompt cached: otherwise the
+   * One throwaway turn with the same system prompt and tools as real turns, so the model server has that long
+   * prompt cached (it is the same for every session: nothing from the request is in it): otherwise the
    * first question after a restart waits for the whole prompt to be processed.
    */
   async warmUp(): Promise<void> {
     if (!this.cfg.warmup || this.warming) return;
     this.warming = true;
     const started = Date.now();
-    let last: Pick<TurnRequest, "language" | "instructions"> = {};
-    try {
-      last = JSON.parse(fs.readFileSync(warmupFile(), "utf8"));
-    } catch {
-      // first start: warm up without them
-    }
     let entry: Entry | undefined;
     try {
-      entry = await this.entry(WARMUP_KEY, { language: last.language, instructions: last.instructions });
+      entry = await this.entry(WARMUP_KEY, {});
       const session = entry.session;
       // The model may still be loading (llama.cpp router): a failed attempt is retried, and only a real answer
       // counts, so the warm-up never runs on in the background next to the first real question
@@ -2144,13 +2177,20 @@ ${text}`;
   }
 
   private rememberForWarmup(req: TurnRequest): void {
-    const want = JSON.stringify({ language: req.language, instructions: req.instructions, time_zone: this.haTimeZone });
+    const want = JSON.stringify({ language: req.language, time_zone: this.haTimeZone });
     try {
       if (fs.existsSync(warmupFile()) && fs.readFileSync(warmupFile(), "utf8") === want) return;
       fs.writeFileSync(warmupFile(), want);
     } catch {
       // only an optimisation
     }
+  }
+
+  /** A conversation is answering right now (a turn or a background task in it) */
+  private running(key: string): boolean {
+    if (this.answering.has(key)) return true;
+    for (const t of this.tasks.values()) if (t.session_key === key && t.state === "running") return true;
+    return false;
   }
 
   /** Status of a background task: running, done or failed; undefined when unknown (or long forgotten) */

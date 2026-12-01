@@ -75,6 +75,10 @@ test("memory: note file, context block, and stripping the block from transcripts
     (name, args) => `${name} ${JSON.stringify(args)}`,
   );
   assert.equal(t, 'User: what\'s new\n(tool: web_fetch {"url":"https://x"})\nAssistant: The summit was cancelled.');
+  // the language and Home Assistant's instructions travel in the first message (not the system prompt)
+  const withHa = contextBlock({ now, tz: TZ, language: "da", instructions: "You just spoke up by yourself (task) and said: Hi?" });
+  assert.match(withHa, /^\[Context for you[^\n]*\nThe time is right now 07:42[^\n]*\nThe user's language is "da"; reply in it\.\n\nInstructions from Home Assistant for this conversation:\nYou just spoke up by yourself \(task\) and said: Hi\?\n/);
+  assert.equal(stripContext(`${withHa}\n\nyes please`), "yes please");
   assert.equal(cleanNote("Sure! Here is the note:\n**Last conversation:** x"), "Last conversation: x");
   assert.equal(cleanNote("nothing useful"), undefined);
 });

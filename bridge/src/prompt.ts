@@ -50,17 +50,13 @@ export function loadAssistantPrompt(cwd: string, agentDir: string): { text: stri
   return { text: DEFAULT_ASSISTANT_PROMPT };
 }
 
-/** The complete assistant section for one session */
-export function buildAssistantSection(
-  cwd: string,
-  agentDir: string,
-  opts: { language?: string; instructions?: string } = {},
-): { text: string; path?: string } {
-  const base = loadAssistantPrompt(cwd, agentDir);
-  let text = base.text;
-  if (opts.language) text += `\n\nThe user's language is "${opts.language}"; reply in it.`;
-  if (opts.instructions?.trim()) text += `\n\n# Instructions from Home Assistant\n${opts.instructions.trim()}`;
-  return { text, path: base.path };
+/**
+ * The complete assistant section for one session. It is the same for every session (nothing from the request in
+ * it), so the model server keeps the long prompt cached: the language and Home Assistant's instructions go into
+ * the first message instead (memory.ts contextBlock).
+ */
+export function buildAssistantSection(cwd: string, agentDir: string): { text: string; path?: string } {
+  return loadAssistantPrompt(cwd, agentDir);
 }
 
 /**

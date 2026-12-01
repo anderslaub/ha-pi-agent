@@ -54,6 +54,10 @@ export interface ContextOptions {
   note?: MemoryNote;
   /** "Tue 24/11 07:00: remind about the dentist", ... */
   wakeups?: string[];
+  /** the language to reply in (Home Assistant's pipeline language) */
+  language?: string;
+  /** Home Assistant's instructions for this conversation (an automation, or Kattio's own spoken notice) */
+  instructions?: string;
 }
 
 /** The parts of a note: "Last conversation: ...", "Before that: ...", and the calendar items */
@@ -74,6 +78,8 @@ export function parseNote(body: string): { last?: string; before?: string; items
  */
 export function contextBlock(o: ContextOptions): string {
   const lines = [CONTEXT_START, nowLine(o.now, o.tz)];
+  if (o.language) lines.push(`The user's language is "${o.language}"; reply in it.`);
+  if (o.instructions?.trim()) lines.push("", "Instructions from Home Assistant for this conversation:", o.instructions.trim());
   const note = o.note ? parseNote(o.note.body) : undefined;
   const hasNote = note && (note.last || note.before || note.items.length);
   if (o.note || o.wakeups?.length) {

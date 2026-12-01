@@ -161,7 +161,7 @@ Home Assistant then runs the pi pipeline only when that wake word is heard.
 
 | Option | Default | |
 |---|---|---|
-| Extra instructions | – | Added to pi's system prompt; templates allowed |
+| Extra instructions | – | Given to pi with the first message of each conversation; templates allowed |
 | Reply budget | 15 s | After this long, the task continues in the background (while a tool works; a model that is only slow gets three times as long) |
 | Conversation memory | per conversation | Or one ongoing session per device |
 | Start a fresh session after | 4 h | Per-device mode only |
@@ -413,6 +413,8 @@ refreshes stop.
 | `conversationKeepDays` | `PI_BRIDGE_CONVERSATION_KEEP_DAYS` | 30 | Saved conversations (pi's session files) are deleted after this many days without a change; 0 keeps them |
 | `autostart` | `PI_BRIDGE_AUTOSTART` | false | Start with interactive pi |
 | `earlyAnswers` | `PI_BRIDGE_EARLY_ANSWERS` | true | Start answering before the speaker is done (`POST /v1/prepare`). Turn it off (`0`) for a model server whose prompt cache suffers from answers thrown away: hybrid models such as Qwen3.5/3.6 on llama.cpp re-read the whole conversation after one |
+| `personSessions` | `PI_BRIDGE_PERSON_SESSIONS` | true | One conversation per person across voice devices (Home Assistant's session mode "per device"): a voice known by name (the speech-to-text's `[Name]` label) has its own conversation. While it is active on one device, the same person on another device is ignored (that device overheard them), and so are the same words reaching a second device within 8 s; after a quiet spell (`activeSeconds`) the conversation moves to the device they talk to. Unknown voices keep the device's conversation |
+| `activeSeconds` | `PI_BRIDGE_ACTIVE_S` | 30 | How long after the last request, or the end of the spoken answer, a person's conversation counts as active on its device |
 | – | `HA_TOKEN` | – | Docker: a Home Assistant long-lived access token, for an MCP server entry in pi's `~/.pi/agent/mcp.json` (`"headers": {"Authorization": "Bearer ${HA_TOKEN}"}`), so the token stays out of prompts |
 
 ### System prompt
@@ -428,8 +430,10 @@ built-in default (plain sentences that work spoken or as text, keep it short, no
 files live in a `va-bridge/` folder, they never affect your normal pi sessions.
 
 Everything pi adds around its base prompt stays: the list of available tools with their guidelines,
-`APPEND_SYSTEM.md`, `AGENTS.md` context files, skills and the working directory. The assistant's language and
-the *Extra instructions* from the HA options are appended to your prompt. The bridge loads the working
+`APPEND_SYSTEM.md`, `AGENTS.md` context files, skills and the working directory. Nothing from a request goes
+into the system prompt, so it is the same for every conversation and the model server keeps it cached: the
+assistant's language, the *Extra instructions* from the HA options and an automation's `extra_system_prompt` go
+into the context block in front of the conversation's first message, with the date and time. The bridge loads the working
 directory's `.pi/` without asking about project trust, so only point it at folders you control. Files are
 re-read for every new session, so no restart is needed.
 

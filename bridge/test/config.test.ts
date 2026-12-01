@@ -43,9 +43,10 @@ test("system prompt: project file beats global file beats built-in", () => {
   assert.equal(buildAssistantSection(cwd, agentDir).text, "global prompt");
   fs.mkdirSync(path.join(cwd, ".pi", "va-bridge"), { recursive: true });
   fs.writeFileSync(path.join(cwd, ".pi", "va-bridge", "SYSTEM.md"), "project prompt");
-  const s = buildAssistantSection(cwd, agentDir, { language: "da", instructions: "Be brief." });
+  const s = buildAssistantSection(cwd, agentDir);
   assert.equal(s.path, path.join(cwd, ".pi", "va-bridge", "SYSTEM.md"));
-  assert.match(s.text, /^project prompt\n\nThe user's language is "da".*\n\n# Instructions from Home Assistant\nBe brief\.$/s);
+  // nothing from the request: the same system prompt for every session (the model server keeps it cached)
+  assert.equal(s.text, "project prompt");
 });
 
 test("task timeout and warm-up defaults, and their overrides", () => {
