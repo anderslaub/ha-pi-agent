@@ -22,8 +22,17 @@ stay free to talk while they work, and your context stays small: you only get th
 
 ## How
 
-1. **Say it**: tell the person you've sent a hamster and roughly how long it takes (news: a minute or two,
-   research: several minutes, images: a minute). Then carry on with the conversation.
+1. **Say it, then stop**: tell the person in a sentence that you've sent a hamster and roughly how long it
+   takes (news: a minute or two, research: several minutes, images: a minute), and end your turn. Carry on with
+   whatever else the conversation is about.
+   - **Never wait for it**: no `sleep`, no checking again and again with `hamster_check`. You are woken with its
+     result the moment it is done, by itself.
+   - **Never do its job yourself** meanwhile (searching, reading, writing its result to a file): that is what you
+     sent it for, and you would tell the same thing twice.
+   - Each of your turns starts with what you're waiting for (`[Waiting for: ...]`): those jobs are on their way.
+     If someone asks for something one of them is doing, say it's coming rather than doing it again.
+   - In a prompt run (an automation woke you, nobody is listening yet): send the hamster and answer exactly
+     `[quiet]`. Its result is delivered when it comes back.
 2. **The task is everything it knows**: it can't ask you or anyone. Write who it is for, what exactly is wanted,
    the language of the answer, and anything you know that helps (names, places, dates, the person's taste).
 3. **When it is done** you get a message starting with `[` (its type's report): the result, and the files it
@@ -35,7 +44,7 @@ stay free to talk while they work, and your context stays small: you only get th
 ## Keeping an eye on them
 
 - `hamster_check` lists running and recent jobs (with how long they have run); with an id it gives that job's
-  result again.
+  result again. Use it when someone asks how they are doing, or to read a result again: never to wait for one.
 - `hamster_steer(id, note)`: a change of plan, something more it should do or know. A job that hasn't started
   gets the note with its task.
 - `hamster_squash(id)`: stop a job that is no longer wanted, or one that has run far longer than its kind should.

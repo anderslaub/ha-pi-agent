@@ -74,6 +74,7 @@ import type { RunPromptRequest } from "./runprompt.ts";
 import type { Wakeup } from "./wakeups.ts";
 import { TurnTiming, timingLine } from "./timing.ts";
 import { hamsterLogLine, isDetail } from "./hamstertrace.ts";
+import { memoryGuard, shouldDetach, waitingNote } from "./guards.ts";
 import type { HamsterTraceEvent } from "./hamstertrace.ts";
 import { Gate, sameRequest } from "./speculation.ts";
 import type { VoicePart } from "./voices.ts";
@@ -120,7 +121,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.9.0";
+export const BRIDGE_VERSION = "0.9.1";
 
 export interface Logger {
   info(msg: string): void;
@@ -227,6 +228,8 @@ interface Run {
   hold?: string[];
   /** Home Assistant dropped the request before the answer was done (the voice device was interrupted): aborting */
   abandoned?: boolean;
+  /** tools working right now (a turn goes on in the background only while one does: guards.ts shouldDetach) */
+  toolsRunning?: number;
 }
 
 /** The voice label a transcript starts with ("[Anders] ..." -> "Anders"), "" for none */
@@ -253,6 +256,8 @@ interface Entry {
   key: string;
   session: AgentSession;
   lastUsed: number;
+  /** own turns (ownTurn) go one after the other: the last one's end */
+  ownTurns?: Promise<void>;
   run?: Run;
   /** answered messages since the last summary for the short-term memory */
   turns: number;
@@ -626,6 +631,13 @@ export class Bridge {
                   return { block: true, reason: "this early answer was thrown away", terminate: true };
                 }
               });
+              // long-term memory is only added to (guards.ts)
+              pi.on("tool_call", (ev: { toolName: string; input?: Record<string, unknown> }) => {
+                const why = memoryGuard(ev.toolName, ev.input);
+                if (!why) return undefined;
+                this.log.info(`${holder.entry?.key ?? key}: refused ${ev.toolName}: it would replace the long-term memory`);
+                return { block: true, reason: why };
+              });
             },
           },
         ],
@@ -786,6 +798,8 @@ ${text}`;
     const started = new Date(entry.started ?? entry.lastUsed);
     const device = entry.device ?? undefined;
     this.summaries = this.summaries.then(async () => {
+      // not while someone waits for an answer: it would take the model (and its cache) from them
+      for (let i = 0; i < 360 && (await this.modelBusy()); i++) await new Promise((r) => setTimeout(r, 500));
       const t0 = Date.now();
       try {
         const now = new Date();
@@ -894,6 +908,24 @@ ${text}`;
    */
   // ------------------------------------------------------------------------------------------ own turns
 
+  /** "[Waiting for: ...]" for this conversation (guards.ts), "" when nothing is on its way */
+  private waiting(entry: Entry): string {
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("pi-hamsters")];
+    let jobs: any[] = [];
+    try {
+      jobs = typeof api?.list === "function" ? api.list() : [];
+    } catch {
+      jobs = [];
+    }
+    return waitingNote(jobs, [...this.tasks.values()], entry.key, entry.session.sessionId, Date.now());
+  }
+
+  /** The text with what the assistant waits for in front of it */
+  private withWaiting(entry: Entry, text: string): string {
+    const w = this.waiting(entry);
+    return w ? `${w} ${text}` : text;
+  }
+
   /**
    * A turn the assistant takes by itself (a hamster finished, a prompt run from outside): in that session, once it is free,
    * with the language and instructions of the last request. What it said, made fit to be spoken.
@@ -910,11 +942,23 @@ ${text}`;
       // no turn yet since the first start
     }
     const entry = await this.entry(key, { language: opts.language ?? last.language, instructions: last.instructions });
-    // someone is talking in it: after that
-    for (let i = 0; entry.run && i < 600; i++) await new Promise((r) => setTimeout(r, 500));
-    entry.started ??= Date.now();
-    await entry.session.prompt(this.decorate(entry, prompt), { expandPromptTemplates: false });
-    await entry.session.waitForIdle();
+    // one own turn at a time in a conversation (two hamsters back at once: one after the other)
+    const before = entry.ownTurns ?? Promise.resolve();
+    let release!: () => void;
+    entry.ownTurns = new Promise<void>((r) => (release = r));
+    try {
+      await before;
+      // someone is talking in it, or it is still answering (a prompt run, a queued request): after that
+      for (let i = 0; (entry.run || entry.session.isStreaming) && i < 1200; i++) await new Promise((r) => setTimeout(r, 500));
+      entry.started ??= Date.now();
+      await entry.session.prompt(this.decorate(entry, this.withWaiting(entry, prompt)), {
+        expandPromptTemplates: false,
+        ...(entry.session.isStreaming ? { streamingBehavior: "followUp" as const } : {}),
+      });
+      await entry.session.waitForIdle();
+    } finally {
+      release();
+    }
     entry.lastUsed = Date.now();
     entry.turns++;
     const lastMsg = entry.session.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string };
@@ -998,6 +1042,15 @@ ${text}`;
   }
 
   // ------------------------------------------------------------------------------------------ prompts from outside
+
+  /** Whether the model is working for someone right now: a turn running, or a session answering */
+  private async modelBusy(): Promise<boolean> {
+    for (const p of this.entries.values()) {
+      const e = await p.catch(() => undefined);
+      if (e && (e.run || e.session.isStreaming)) return true;
+    }
+    return false;
+  }
 
   /** Whether a conversation is going on: a turn running, or a request in the last minute */
   async busy(now = Date.now()): Promise<boolean> {
@@ -1492,9 +1545,11 @@ ${text}`;
         break;
       }
       case "tool_execution_end":
+        run.toolsRunning = Math.max(0, (run.toolsRunning ?? 0) - 1);
         run.timing.toolEnd(String(event.toolCallId));
         break;
       case "tool_execution_start":
+        run.toolsRunning = (run.toolsRunning ?? 0) + 1;
         if (run.detached) {
           const task = this.tasks.get(run.taskId);
           if (task) task.tool = toolSummary(event.toolName, event.args);
@@ -1510,10 +1565,15 @@ ${text}`;
    * conversation used last (a follow-up, within two minutes) or a new one; the output and tool calls wait.
    */
   async prepare(text: string, turn?: number): Promise<boolean> {
+    if (!this.cfg.earlyAnswers) return false;
     if (this.early && sameRequest(this.early.text, text)) return true;
     if (this.early) await this.discardEarly("the speaker went on");
     // turn 1: a new conversation (each wake word starts one); later turns: the conversation used last
-    let entry = turn === 1 ? undefined : await this.recentEntry(120_000);
+    const recent = await this.recentEntry(120_000);
+    let entry = turn === 1 ? undefined : recent;
+    // a new session right after a conversation would take that conversation's place in the model server's cache
+    // (it starts with the same system prompt), and the next turn there would read its whole prompt again
+    if (!entry && recent) return false;
     let key = entry?.key;
     let isNew = false;
     if (!entry) {
@@ -1539,7 +1599,7 @@ ${text}`;
     }
     const contextSent = entry.contextSent;
     const leafBefore = entry.session.sessionManager.getLeafId();
-    const prompt = this.decorate(entry, voiced);
+    const prompt = this.decorate(entry, this.withWaiting(entry, voiced));
     const run: Run = {
       taskId: randomUUID(),
       filter: new SpeechFilter(),
@@ -1702,6 +1762,7 @@ ${text}`;
       // who is writing (or talking on their phone): the assistant can't tell that from the words
       const user = req.user?.name?.trim();
       if (user) prompt = `${userNote(user)} ${prompt}`;
+      prompt = this.withWaiting(entry, prompt);
       // the first answer in the conversation of a message passed on: what was passed on, from whom
       const passed = key.startsWith("conversation:") ? this.messages.take(key.slice("conversation:".length)) : undefined;
       if (passed) {
@@ -1782,10 +1843,11 @@ ${text}`;
       this.log.info(`${key}: turn detached after ${Math.round((Date.now() - started) / 1000)}s as background task ${run.taskId}`);
     };
     const taskTimeoutMs = Math.max(1, this.cfg.taskTimeoutMinutes) * 60_000;
-    // Detach once the budget is used up, but never in the middle of a sentence that is being streamed
+    // Detach once the budget is used up while a tool works (a model that is only slow is waited for longer), but
+    // never in the middle of a sentence that is being streamed
     const timer = setInterval(() => {
       const now = Date.now();
-      if (now - started > budgetMs && now - run.lastTextAt > 1500) detach();
+      if (shouldDetach({ now, started, budgetMs, lastTextAt: run.lastTextAt, toolsRunning: run.toolsRunning ?? 0 })) detach();
       // A background task must never run forever (e.g. a model going round in circles with its tools)
       if (run.detached && !run.timedOut && now - started > taskTimeoutMs) {
         run.timedOut = true;

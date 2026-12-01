@@ -63,11 +63,14 @@ function answer(last: string): string {
   if (last.includes("Stay quiet")) return "[quiet]";
   if (last.includes("[Hamster news")) return "The news: **cats** won, says [the paper](https://n.example).";
   if (last.includes("Look around")) return "All is calm at home.";
+  if (last.includes("Take your time")) return "Done, slowly.";
   return "Good morning, Anders!";
 }
 
 let server: http.Server;
 let bridge: any;
+/** the last user message of every model request */
+const asked: string[] = [];
 const notices: any[] = [];
 let cwd: string;
 
@@ -80,7 +83,9 @@ before(async () => {
       const users = (body.messages ?? []).filter((m: any) => m.role === "user");
       const last = users.at(-1);
       const text = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
-      sse(res, answer(text));
+      asked.push(text);
+      if (text.includes("Take your time")) setTimeout(() => sse(res, answer(text)), 2000);
+      else sse(res, answer(text));
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -210,4 +215,37 @@ test("a finished hamster wakes the assistant in the conversation that sent it", 
   assert.equal(full[1].id, undefined, "a step is not kept");
   assert.equal(full[1].name, "web");
   for (const close of closers) close();
+});
+
+test("a hamster back while its conversation is still answering: reported after that, never lost", async () => {
+  let listener!: (job: any) => Promise<void>;
+  const running = [{ id: "j9", type: "nerd", status: "running", task: "Why is the sky blue?", created: Date.now() - 5000, started: Date.now() - 4000 }];
+  (globalThis as any)[Symbol.for("pi-hamsters")] = {
+    onFinished: (fn: any) => {
+      listener = fn;
+      return () => undefined;
+    },
+    onEvent: () => () => undefined,
+    list: () => running,
+    describe: (job: any) => `[Hamster news, job ${job.id}: done]\n${job.result}`,
+  };
+  bridge.hamstersHooked = false;
+  const before = notices.length;
+  // a prompt run whose answer takes a while
+  const r = await bridge.runPrompt({ text: "Take your time, please.", person: "Anders" });
+  const entry = await bridge.entries.get(`conversation:${r.conversation_id}`);
+  for (let i = 0; i < 100 && !entry.session.isStreaming; i++) await new Promise((res) => setTimeout(res, 20));
+  assert.ok(entry.session.isStreaming, "the prompt run should still be answering");
+  assert.ok(listener, "the bridge didn't listen to the hamsters");
+  // the hamster sent from it comes back now
+  await listener({ id: "j3", type: "news", task: "news", status: "done", result: "Cats won.", origin: { sessionId: entry.session.sessionId } });
+  const a = await nextNotice(before + 1);
+  const b = await nextNotice(before + 2);
+  assert.deepEqual([a?.kind, b?.kind], ["prompt", "hamster"]);
+  assert.equal(a.text, "Done, slowly.");
+  assert.equal(b.ref, "j3");
+  assert.equal(b.conversation_id, r.conversation_id);
+  // every turn says what is still on its way
+  const report = asked.findLast((t) => t.includes("[Hamster news, job j3"));
+  assert.match(report ?? "", /\[Waiting for: hamster nerd \(job j9, running \d+ s/);
 });

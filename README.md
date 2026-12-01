@@ -29,7 +29,8 @@ The repository is two things at once: a HACS integration (`custom_components/pi_
 - **Speech-friendly.** Pi is told it's speaking. Markdown, code blocks, tables and URLs are stripped
   before the text reaches TTS.
 - **Long tasks run in the background.** If pi is still working after the *reply budget*
-  (default 15 s):
+  (default 15 s) while a tool works (a search, a script; a model that is only slow to start or still talking
+  gets three times the budget):
   1. The satellite says "I'm on it. I'll let you know when it's done."
   2. Pi keeps working.
   3. The final answer is **announced on the same satellite** when it's ready. With no satellite, it
@@ -161,7 +162,7 @@ Home Assistant then runs the pi pipeline only when that wake word is heard.
 | Option | Default | |
 |---|---|---|
 | Extra instructions | – | Added to pi's system prompt; templates allowed |
-| Reply budget | 15 s | After this long, the task continues in the background |
+| Reply budget | 15 s | After this long, the task continues in the background (while a tool works; a model that is only slow gets three times as long) |
 | Conversation memory | per conversation | Or one ongoing session per device |
 | Start a fresh session after | 4 h | Per-device mode only |
 | Announce what the assistant says by itself | on | Results of long tasks, wake-ups, hamsters, prompts run by automations and messages: spoken in the voice of the assistant that uses pi, or a persistent notification. Off = only the events (`pi_agent_notice`, ...), for an integration such as Kattio or an automation that delivers them |
@@ -231,6 +232,17 @@ days, so the assistant can ask how the concert went. Long-term facts belong in p
 recent thread. The block is part of the message and not of the system prompt: in the model's prompt the system
 prompt is followed by the tool list, and changing it would make llama.cpp process all of it again for every
 session (about 8 s for 8,000 tokens on a Radeon 890M).
+
+The note is written when the model is free: while someone waits for an answer it waits (up to three minutes), so
+it never takes the model, and its cache, from them.
+
+**What the assistant is waiting for** comes in front of every turn when something is on its way:
+`[Waiting for: hamster news (job 1a2b3c4d, running 40 s): "..."; ...]` (hamsters out, and this conversation's own
+answer still working in the background), so it never does a job again that a hamster is doing, or waits for one.
+
+**Long-term memory is only added to.** With a memory package such as pi-memory, `memory_write` with mode
+`overwrite` on the long-term memory, and writing or editing `memory/MEMORY.md` as a file, are refused (the model
+is told to append a correction instead): one bad call would make it forget everything it knows about the home.
 
 The assistant also gets tools to wake itself up (`wakeup_set`, `wakeup_list`, `wakeup_cancel`): at that time it
 speaks up by itself on the voice device it was talking on, to remind someone or to ask how something went. It
@@ -393,6 +405,7 @@ refreshes stop.
 | `history` | `PI_BRIDGE_HISTORY` | true | Past conversations: the `conversation_search`, `conversation_read` and `conversation_delete` tools (delete only when asked, for good) |
 | `conversationKeepDays` | `PI_BRIDGE_CONVERSATION_KEEP_DAYS` | 30 | Saved conversations (pi's session files) are deleted after this many days without a change; 0 keeps them |
 | `autostart` | `PI_BRIDGE_AUTOSTART` | false | Start with interactive pi |
+| `earlyAnswers` | `PI_BRIDGE_EARLY_ANSWERS` | true | Start answering before the speaker is done (`POST /v1/prepare`). Turn it off (`0`) for a model server whose prompt cache suffers from answers thrown away: hybrid models such as Qwen3.5/3.6 on llama.cpp re-read the whole conversation after one |
 | – | `HA_TOKEN` | – | Docker: a Home Assistant long-lived access token, for an MCP server entry in pi's `~/.pi/agent/mcp.json` (`"headers": {"Authorization": "Bearer ${HA_TOKEN}"}`), so the token stays out of prompts |
 
 ### System prompt

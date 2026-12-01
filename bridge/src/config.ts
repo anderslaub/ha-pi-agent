@@ -63,6 +63,9 @@ export interface BridgeConfig {
   conversationKeepDays: number;
   /** extension only: start the bridge when an interactive pi starts */
   autostart: boolean;
+  /** answers started before the speaker is done (POST /v1/prepare); off for a model server whose cache suffers
+   *  from answers thrown away (hybrid models such as Qwen3.5/3.6 on llama.cpp) */
+  earlyAnswers: boolean;
 }
 
 /** What the settings file may contain (all optional) */
@@ -94,6 +97,7 @@ export interface ConfigFile {
   history?: boolean;
   conversationKeepDays?: number;
   autostart?: boolean;
+  earlyAnswers?: boolean;
 }
 
 /** A number setting where 0 is a valid value */
@@ -165,6 +169,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, file = configPa
     history: env.PI_BRIDGE_HISTORY ? env.PI_BRIDGE_HISTORY !== "0" : f.history !== false,
     conversationKeepDays: num(env.PI_BRIDGE_CONVERSATION_KEEP_DAYS, f.conversationKeepDays, 30),
     autostart: env.PI_BRIDGE_AUTOSTART ? env.PI_BRIDGE_AUTOSTART === "1" : Boolean(f.autostart),
+    earlyAnswers: env.PI_BRIDGE_EARLY_ANSWERS ? env.PI_BRIDGE_EARLY_ANSWERS !== "0" : f.earlyAnswers !== false,
   };
 }
 

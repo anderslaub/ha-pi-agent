@@ -64,11 +64,17 @@ function runner(cwd: string): Runner {
     r.fallback = (job) => {
       const pi = job.origin.sessionId ? senders.get(job.origin.sessionId) : undefined;
       if (!pi) return false;
-      pi.sendMessage(
-        { customType: "hamster-result", content: r.describe(job), display: true },
-        { triggerTurn: true, deliverAs: "followUp" },
-      );
-      return true;
+      try {
+        pi.sendMessage(
+          { customType: "hamster-result", content: r.describe(job), display: true },
+          { triggerTurn: true, deliverAs: "followUp" },
+        );
+        return true;
+      } catch {
+        // that session is gone (replaced or reloaded): the job stays unreported for the next listener
+        senders.delete(job.origin.sessionId!);
+        return false;
+      }
     };
     return r;
   });
@@ -145,7 +151,10 @@ export default function hamsters(pi: ExtensionAPI): void {
           sessionFile: ctx?.sessionManager?.getSessionFile?.(),
           cwd: ctx?.cwd,
         });
-        return text(`Hamster ${job.type} is on it (job ${job.id}). You'll be told when it is done.`);
+        return text(
+          `Hamster ${job.type} is on it (job ${job.id}). You'll be woken with its result when it is done: don't ` +
+            "wait or check on it, and don't do its job yourself. Say it's on its way and end your turn.",
+        );
       } catch (err) {
         return text((err as Error).message);
       }
@@ -155,7 +164,9 @@ export default function hamsters(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "hamster_check",
     label: "Check the hamsters",
-    description: "How the hamsters are doing: without an id the running and recent jobs, with an id that job and its result.",
+    description:
+      "How the hamsters are doing: without an id the running and recent jobs, with an id that job and its result. " +
+      "For when someone asks, never to wait for a result: you are woken with it when the job is done.",
     parameters: {
       type: "object",
       properties: { id: { type: "string", description: "A job id" } },
@@ -231,7 +242,13 @@ export default function hamsters(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (_ev: unknown, ctx: any) => {
-    const id = ctx?.sessionManager?.getSessionId?.();
+    // the ctx of a session that was replaced throws on use: then there is nothing to forget here
+    let id: string | undefined;
+    try {
+      id = ctx?.sessionManager?.getSessionId?.();
+    } catch {
+      return;
+    }
     if (id && senders.get(id) === pi) senders.delete(id);
   });
 }

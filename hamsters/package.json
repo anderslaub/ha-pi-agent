@@ -1,6 +1,6 @@
 {
   "name": "pi-hamsters",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Background helpers for pi: hand a job to a helper with its own model, tools and prompt, get a short result back when it is done",
   "keywords": [
     "pi-package",

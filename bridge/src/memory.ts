@@ -132,7 +132,11 @@ export function stripContext(text: string): string {
   const a = s.indexOf(CONTEXT_START);
   const b = s.indexOf(CONTEXT_END);
   if (a >= 0 && b > a) s = s.slice(0, a) + s.slice(b + CONTEXT_END.length);
-  return s.replace(/^\s*\[Time: \d{1,2}:\d{2}\]\s*/, "").replace(USER_NOTE, "").trim();
+  return s
+    .replace(/^\s*\[Time: \d{1,2}:\d{2}\]\s*/, "")
+    .replace(/\[Waiting for: [^\]]*\]\s*/g, "")
+    .replace(USER_NOTE, "")
+    .trim();
 }
 
 type Part = { type?: string; text?: string; name?: string; arguments?: Record<string, unknown> };
