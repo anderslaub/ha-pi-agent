@@ -89,7 +89,7 @@ docker compose up -d --build
   through. Changes to `.env` apply with `docker compose up -d` (a restart does not re-read it).
 - **pi inside the container:** `docker compose exec va-bridge pi` (or `docker exec -it pi-va-bridge pi`; the
   `-it` is needed for the interactive UI). It always runs as the container's user. Use it to `/login` to a
-  provider, and `/model` to pick the default model; both are kept in the `pi-agent` volume. A shell:
+  provider, and `/model` to pick the default model; both are kept in `docker/pi-home` (see *pi's state*). A shell:
   `docker compose exec -u node va-bridge bash`.
 - **Model:** `PI_BRIDGE_MODEL` in `.env` (e.g. `anthropic/claude-sonnet-5-5`; list them with
   `docker compose exec va-bridge pi --list-models`), else the default picked with `/model`. The log and
@@ -115,7 +115,12 @@ docker compose up -d --build
   `docker compose restart`. Compose refuses to start until the file exists.
 - **Local compose changes** (ports, extra volumes) go in `docker/compose.override.yaml` (git-ignored); docker
   compose merges it automatically.
-- **pi's state** (logins, settings, packages, session history) is kept in the `pi-agent` volume.
+- **pi's state** (logins, settings, packages, sessions, the assistant's memory): `PI_HOME` (default
+  `docker/pi-home`, git-ignored) is mounted as `/home/node/.pi`. It holds secrets (`agent/auth.json`): keep the
+  folder private. **Upgrading from the `pi-agent` volume** (older setups): copy it over before the update, or the
+  assistant starts without its memory, logins and sessions:
+  `docker compose stop && docker run --rm -v docker_pi-agent:/from -v "$PWD/pi-home:/to" --entrypoint cp pi-va-bridge -a /from/. /to/`
+  (`docker volume ls` shows the volume's name), then `git pull` and `docker compose up -d --build`.
 - **Hamster types:** `HAMSTERS` (default `docker/hamsters`, git-ignored) is mounted as pi's hamster folder
   (`~/.pi/agent/hamsters`), so your types and the ones the assistant breeds are plain files on the host. On the
   first start it gets the examples (news, nerd, artist) when it is empty.

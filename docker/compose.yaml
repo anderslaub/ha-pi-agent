@@ -95,10 +95,8 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      # pi's own state: logins, settings, installed packages, session history
-      - pi-agent:/home/node/.pi
+      # pi's own state, kept on the host: logins, settings, installed packages, sessions, the assistant's memory.
+      # docker/pi-home/ (git-ignored; holds secrets such as auth.json)
+      - ${PI_HOME:-./pi-home}:/home/node/.pi
       # The hamster types (yours and the ones the assistant breeds), kept on the host: docker/hamsters/ (git-ignored)
       - ${HAMSTERS:-./hamsters}:/home/node/.pi/agent/hamsters
-
-volumes:
-  pi-agent:
