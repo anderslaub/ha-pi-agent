@@ -14,7 +14,6 @@ result: |
   brackets. Plain text, no links, no markdown. If the task asked about something specific, only that.
 report: |
   [The news hamster is back (job {id})]
-  You asked it: {task}
   Headlines:
   {result}
   Read the few that matter most to whoever asked, in your own words, as you would say them out loud.

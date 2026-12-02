@@ -58,7 +58,12 @@ export interface ContextOptions {
   language?: string;
   /** Home Assistant's instructions for this conversation (an automation, or Kattio's own spoken notice) */
   instructions?: string;
+  /** a last conversation this recent is likely what the person goes on with: not framed as unrelated */
+  recentMs?: number;
 }
+
+/** A last conversation within this long is recent talk (the person may well go on with it) */
+export const RECENT_TALK_MS = 2 * 3600_000;
 
 /** The parts of a note: "Last conversation: ...", "Before that: ...", and the calendar items */
 export function parseNote(body: string): { last?: string; before?: string; items: string[] } {
@@ -82,21 +87,30 @@ export function contextBlock(o: ContextOptions): string {
   if (o.instructions?.trim()) lines.push("", "Instructions from Home Assistant for this conversation:", o.instructions.trim());
   const note = o.note ? parseNote(o.note.body) : undefined;
   const hasNote = note && (note.last || note.before || note.items.length);
-  if (o.note || o.wakeups?.length) {
+  const recent = !!o.note && o.now.getTime() - o.note.at.getTime() < (o.recentMs ?? RECENT_TALK_MS);
+  if (o.note && recent) {
+    // recent talk: what the person may well go on with now (a reply after a re-wake, or to a notice)
+    lines.push("", "Your most recent talk, which what the user says now may continue:");
+    lines.push(lastConversationLine(o.note.at, o.now, o.tz));
+    if (note?.last) lines.push(`In it: "${note.last}"`);
+    if (note?.before) lines.push(`Earlier: "${note.before}" (for reference)`);
+    if (note?.items.length) lines.push("Calendar notes (bring one up only when it is due):", ...note.items.map((i) => `- ${i}`));
+    else if (!hasNote && o.note.body) lines.push(`Notes: "${o.note.body}"`);
+  } else if (o.note || o.wakeups?.length) {
     lines.push(
       "",
       "Background notes, for reference only. They are probably unrelated to what the user wants now: do not bring " +
         "them up and do not let them steer your answer, unless the user asks about them or a dated item is due " +
         "(today, or just past).",
     );
-  }
-  if (o.note) lines.push(lastConversationLine(o.note.at, o.now, o.tz));
-  if (note && hasNote) {
-    if (note.last) lines.push(`In it you talked about: "${note.last}" (this may be irrelevant now)`);
-    if (note.before) lines.push(`Earlier: "${note.before}"`);
-    if (note.items.length) lines.push("Calendar notes:", ...note.items.map((i) => `- ${i}`));
-  } else if (o.note?.body) {
-    lines.push(`Notes: "${o.note.body}" (may be irrelevant now)`);
+    if (o.note) lines.push(lastConversationLine(o.note.at, o.now, o.tz));
+    if (note && hasNote) {
+      if (note.last) lines.push(`In it you talked about: "${note.last}" (this may be irrelevant now)`);
+      if (note.before) lines.push(`Earlier: "${note.before}"`);
+      if (note.items.length) lines.push("Calendar notes:", ...note.items.map((i) => `- ${i}`));
+    } else if (o.note?.body) {
+      lines.push(`Notes: "${o.note.body}" (may be irrelevant now)`);
+    }
   }
   if (o.wakeups?.length) lines.push("Wake-ups you have set:", ...o.wakeups.map((w) => `- ${w}`));
   lines.push(
@@ -119,11 +133,14 @@ export function userNote(name: string): string {
   return `[Home Assistant user: ${name.replace(/[\[\]]/g, "").trim()}]`;
 }
 
-const USER_NOTE = /^\s*\[Home Assistant user: ([^\]]*)\]\s*/;
+const USER_NOTE = /\[Home Assistant user: ([^\]]*)\]\s*/;
 
-/** The user named in front of a message (see userNote), if any */
+/**
+ * The user named in a message (see userNote), if any: wherever the bridge's notes put it ([Time], [Waiting for]
+ * or a passed-on note may come first)
+ */
 export function noteUser(text: string): string | undefined {
-  return USER_NOTE.exec(text.replace(/^\s*\[Time: \d{1,2}:\d{2}\]\s*/, ""))?.[1]?.trim() || undefined;
+  return USER_NOTE.exec(text)?.[1]?.trim() || undefined;
 }
 
 function stripContextBlock(text: string): string {
@@ -141,7 +158,7 @@ export function stripContext(text: string): string {
   return s
     .replace(/^\s*\[Time: \d{1,2}:\d{2}\]\s*/, "")
     .replace(/\[Waiting for: [^\]]*\]\s*/g, "")
-    .replace(USER_NOTE, "")
+    .replace(new RegExp(USER_NOTE.source, "g"), "")
     .trim();
 }
 
@@ -185,6 +202,8 @@ export interface SummaryInput {
   device?: string;
   started: Date;
   transcript: string;
+  /** the transcript is only what is new in a conversation the old note's "Last conversation" already has */
+  continued?: boolean;
 }
 
 export function summaryPrompt(i: SummaryInput): string {
@@ -212,12 +231,16 @@ Rules:
 - Add events, plans, appointments, visits and things people said they will do or want remembered. Not small
   talk, and not what the assistant only looked up (that belongs in "Last conversation").
 - Items sorted by date, at most 8. If the list is empty, write "- nothing".
+- Keep who said what: the [Name] labels and "(Home Assistant user)" in the transcript say who spoke.
 - At most 900 characters in total. Nothing else: no heading, no markdown except the "- " items.`;
 }
 
 export function summaryMessage(i: SummaryInput): string {
   const old = i.old ? `Old note (written ${dayLabel(i.old.at, i.tz)} ${hhmm(i.old.at, i.tz)}):\n${i.old.body}` : "Old note: (none)";
-  return `${old}\n\nConversation (${i.device ? `device ${i.device}, ` : ""}${dayLabel(i.started, i.tz)} ${hhmm(i.started, i.tz)} to ${hhmm(i.now, i.tz)}):\n${i.transcript}`;
+  const head = i.continued
+    ? "The same conversation went on (only what is new since the old note; update its \"Last conversation\" with it, don't repeat it)"
+    : "Conversation";
+  return `${old}\n\n${head} (${i.device ? `device ${i.device}, ` : ""}${dayLabel(i.started, i.tz)} ${hhmm(i.started, i.tz)} to ${hhmm(i.now, i.tz)}):\n${i.transcript}`;
 }
 
 /** The summarizer's answer as a note body; undefined when it does not look like one */

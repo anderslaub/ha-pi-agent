@@ -24,3 +24,17 @@ test("turn timing records model calls, tools and the longest gap between spoken 
   assert.equal(j.text_pieces, 2);
   assert.ok(j.longest_text_gap >= 25);
 });
+
+test("the timing line counts text sent at the final flush (#33)", async () => {
+  const { timingLine, speechMs } = await import("../src/timing.ts");
+  const t = new TurnTiming();
+  t.llmStart();
+  t.llmEnd();
+  assert.match(timingLine(t), /no text/);
+  t.textSent(0);
+  assert.match(timingLine(t), /no text/, "nothing was sent");
+  t.textSent(12); // all the text came at the flush
+  t.done = t.now();
+  assert.match(timingLine(t), /first text [\d.]+s \(1 pieces\)/);
+  assert.equal(speechMs("x".repeat(28), 14), 2000);
+});

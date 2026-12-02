@@ -12,8 +12,10 @@
  *  - [text](url) becomes "text", bare URLs become "a link"
  *  - emojis are removed
  *  - what a model writes that is not meant to be said: a line that is all *stage direction*, an echo of the
- *    transcript's labels and notes ("[unknown voice 3f2a] ...", "[System: ...]", "[Anders] speaks: ..."), and a
- *    tool's name written out instead of called ("not_for_me with remark"); a leading "[Name]" label is removed
+ *    transcript's labels ("[unknown voice 3f2a] ...", "[Anders] speaks: ..."), and a tool's name written out
+ *    instead of called ("not_for_me with remark"); a leading "[Name]" label is removed
+ *  - a note of the bridge's echoed at the start of a line ("[Time: 10:42]", "[System: ...]", "[Waiting for: ...]")
+ *    is removed, and the rest of the line is said
  */
 export class SpeechFilter {
   private buf = "";
@@ -25,6 +27,7 @@ export class SpeechFilter {
 
   push(delta: string): string {
     this.buf += delta;
+    this.stripNotes();
     let out = "";
     let nl: number;
     while ((nl = this.buf.indexOf("\n")) >= 0) {
@@ -32,6 +35,7 @@ export class SpeechFilter {
       this.buf = this.buf.slice(nl + 1);
       out += this.line(line, true);
       this.lineStarted = false;
+      this.stripNotes();
     }
     // Partial line: speak complete sentences early (not inside code, tables or a possible fence)
     if (!this.inCode && this.buf.length > 0) {
@@ -48,6 +52,13 @@ export class SpeechFilter {
       }
     }
     return out;
+  }
+
+  /** An echoed note at the start of the line being built goes, once it is complete (the rest is said) */
+  private stripNotes(): void {
+    if (this.lineStarted || this.inCode) return;
+    const m = LEADING_NOTES.exec(this.buf);
+    if (m && m[0].length) this.buf = this.buf.slice(m[0].length);
   }
 
   flush(): string {
@@ -75,6 +86,8 @@ export class SpeechFilter {
     if (this.inCode) return "";
     let s = raw;
     if (!this.lineStarted) {
+      s = s.replace(LEADING_NOTES, "");
+      if (!s.trim() && raw.trim()) return complete ? "\n" : "";
       if (NOT_SPOKEN.some((re) => re.test(s))) return complete ? "\n" : "";
       s = s.replace(LEADING_LABEL, "");
       // table rows
@@ -120,10 +133,16 @@ const EMOJI =
 /** Whole lines that are not meant to be said (see the class doc) */
 const NOT_SPOKEN = [
   /^\s*\*(?!\*)[^*\n]+\*\s*$/, // *waits a few seconds*
-  /^[\s*_]*\[(?:unknown voice\b|system:|time:|context\b)[^\]]*\]/i,
+  /^[\s*_]*\[(?:unknown voice\b|context\b)[^\]]*\]/i,
   /^[\s*_]*(?:\[[^\]\n]{1,60}\]|"[^"\n]{1,60}")\s+speaks:/i,
   /^[\s*_`]*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b[^\n]{0,60}$/, // not_for_me, voice_list {...}
 ];
+
+/**
+ * The bridge's own notes, echoed by the model at the start of a line: removed, the rest of the line is said
+ * ("[Time: 10:42] Sure, ..." -> "Sure, ..."). Only complete notes (with their closing bracket).
+ */
+const LEADING_NOTES = /^(?:[\s*_]*\[(?:system|time|waiting for)\s*:[^\]\n]*\][*_]*[ \t]*(?:[—–-][ \t]*)?)+/i;
 
 /** A speaker label in front of a line ("[Anders] ...", "[Anders] — ...") */
 const LEADING_LABEL = /^\s*\[[^\]\n]{1,60}\]\s*(?:[—–-]\s*)?/;

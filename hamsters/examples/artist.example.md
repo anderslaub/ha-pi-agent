@@ -15,7 +15,6 @@ result: |
   One line per image: its path, then a dash and what it shows in a few words.
 report: |
   [The artist hamster made something (job {id})]
-  You asked for: {task}
   {result}
   Tell whoever asked that it is ready and what it shows, in a sentence or two.
 ---

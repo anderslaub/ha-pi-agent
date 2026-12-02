@@ -167,7 +167,7 @@ test("only_if_idle: not while a conversation is going on", async () => {
 
 test("a finished hamster wakes the assistant in the conversation that sent it", async () => {
   const first = notices[0];
-  let listener!: (job: any) => Promise<void>;
+  let listener!: (job: any) => Promise<boolean>;
   let traced!: (ev: any) => void;
   (globalThis as any)[Symbol.for("pi-hamsters")] = {
     onFinished: (fn: any) => {
@@ -184,7 +184,8 @@ test("a finished hamster wakes the assistant in the conversation that sent it", 
   await bridge.runPrompt({ text: "Stay quiet, please." });
   await new Promise((r) => setTimeout(r, 1500));
   assert.ok(listener, "the bridge didn't listen to the hamsters");
-  await listener({ id: "j1", type: "news", task: "news", status: "done", result: "Cats won.", origin: { sessionId: first.session_id } });
+  // I8: the listener says the report reached its conversation
+  assert.equal(await listener({ id: "j1", type: "news", task: "news", status: "done", result: "Cats won.", origin: { sessionId: first.session_id } }), true);
   const n = await nextNotice(3);
   assert.equal(n.kind, "hamster");
   assert.equal(n.conversation_id, first.conversation_id);
@@ -218,8 +219,8 @@ test("a finished hamster wakes the assistant in the conversation that sent it", 
 });
 
 test("a hamster back while its conversation is still answering: reported after that, never lost", async () => {
-  let listener!: (job: any) => Promise<void>;
-  const running = [{ id: "j9", type: "nerd", status: "running", task: "Why is the sky blue?", created: Date.now() - 5000, started: Date.now() - 4000 }];
+  let listener!: (job: any) => Promise<boolean>;
+  const running: any[] = [{ id: "j9", type: "nerd", status: "running", task: "Why is the sky blue?", created: Date.now() - 5000, started: Date.now() - 4000, origin: {} }];
   (globalThis as any)[Symbol.for("pi-hamsters")] = {
     onFinished: (fn: any) => {
       listener = fn;
@@ -236,6 +237,7 @@ test("a hamster back while its conversation is still answering: reported after t
   const entry = await bridge.entries.get(`conversation:${r.conversation_id}`);
   for (let i = 0; i < 100 && !entry.session.isStreaming; i++) await new Promise((res) => setTimeout(res, 20));
   assert.ok(entry.session.isStreaming, "the prompt run should still be answering");
+  running[0].origin.sessionId = entry.session.sessionId; // a job this conversation sent
   assert.ok(listener, "the bridge didn't listen to the hamsters");
   // the hamster sent from it comes back now
   await listener({ id: "j3", type: "news", task: "news", status: "done", result: "Cats won.", origin: { sessionId: entry.session.sessionId } });

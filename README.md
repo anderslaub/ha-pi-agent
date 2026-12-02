@@ -36,10 +36,12 @@ The repository is two things at once: a HACS integration (`custom_components/pi_
   3. The final answer is **announced on the same satellite** when it's ready. With no satellite, it
      becomes a persistent notification.
   4. A `pi_agent_task_finished` event fires for automations.
-- **Follow-up questions keep the mic open.** A reply ending in "?" continues the conversation, like
-  other LLM agents.
+- **Multi-turn, always.** Voice devices listen again after every answer; the conversation ends when the person
+  wants it to (judged, not matched on words), says nothing, or taps.
+- **One conversation thread across wake words and notices.** A wake word soon after the last request, or a reply
+  to something the assistant said by itself, continues the same pi session (see *Conversation threads*).
 - **Conversation memory, your choice:**
-  - a new pi session for each conversation, or
+  - a pi session per conversation thread, or
   - one ongoing session per device that resets after a quiet period ("what did we talk about
     this morning?").
 - **Busy handling.** Talk to it while a background task is running and your request is queued as a
@@ -162,10 +164,10 @@ Home Assistant then runs the pi pipeline only when that wake word is heard.
 | Option | Default | |
 |---|---|---|
 | Extra instructions | – | Given to pi with the first message of each conversation; templates allowed |
-| Reply budget | 15 s | After this long, the task continues in the background (while a tool works; a model that is only slow gets three times as long) |
+| Reply budget | 15 s | After this long, the task continues in the background (while a tool works; a model that is only slow gets three times as long). The shared tuning's `answer.budget_s` takes precedence |
 | Conversation memory | per conversation | Or one ongoing session per device |
 | Start a fresh session after | 4 h | Per-device mode only |
-| Announce what the assistant says by itself | on | Results of long tasks, wake-ups, hamsters, prompts run by automations and messages: spoken in the voice of the assistant that uses pi, or a persistent notification. Off = only the events (`pi_agent_notice`, ...), for an integration such as Kattio or an automation that delivers them |
+| Announce what the assistant says by itself | automatic | Results of long tasks, wake-ups, hamsters, prompts run by automations and messages: spoken in the voice of the assistant that uses pi (with `start_conversation`, listening, when the notice expects an answer), or a persistent notification. *Automatic*: only while no integration that delivers the notices itself (Kattio) is loaded, so nothing is said twice. *Never* = only the events (`pi_agent_notice`, ...). Older entries with "on" count as automatic |
 | Debug mode | off | Logs every text to and from pi (heard, replies, tool calls, background results) in the HA log and the logbook, and every step of a hamster's run (see *Tracing hamsters*) |
 | Background / busy / failed messages | English | Change them if your assistant speaks another language. In the failed message, `{error}` is replaced by the reason |
 | Working directory | bridge default | Where pi starts (its project `AGENTS.md`, `.pi/` apply) |
@@ -225,8 +227,14 @@ Calendar notes:
 - Sat 28/11: Ellie goes to her mom's place for the weekend
 ```
 
+When the last conversation was less than two hours ago, it is offered as recent talk the person may go on with
+("Your most recent talk, which what the user says now may continue"), not as "probably unrelated".
+
 The note (`short-term-memory.md` in the workspace) is rewritten by the chat model, thinking off, when a
-conversation has been quiet for a minute (a voice device starts a new conversation per wake word): who the assistant talked to and what about (with links or file
+conversation ends (the person ends it, it is dismissed as noise, or it has been quiet for
+`memory.summary_after_min`). Only what is new since the last summary goes in, with who said it, and only
+conversations someone talked in count (not a hamster's session or a prompt run nobody answered); it is never written
+in the middle of an answer. It says who the assistant talked to and what about (with links or file
 names for the details), one line condensing the conversations before, and a mini calendar. Past dates stay a few
 days, so the assistant can ask how the concert went. Long-term facts belong in pi's own memory; this note is the
 recent thread. The block is part of the message and not of the system prompt: in the model's prompt the system
@@ -237,15 +245,17 @@ The note is written when the model is free: while someone waits for an answer it
 it never takes the model, and its cache, from them.
 
 **What the assistant is waiting for** comes in front of every turn when something is on its way:
-`[Waiting for: hamster news (job 1a2b3c4d, running 40 s): "..."; ...]` (hamsters out, and this conversation's own
-answer still working in the background), so it never does a job again that a hamster is doing, or waits for one.
+`[Waiting for: hamster news (job 1a2b3c4d, running 40 s): "..."; ...]`: this conversation's own work only (the
+hamsters it sent that are out, or done with their report still on its way, and its own answer still working in the
+background), so it never does a job again that a hamster is doing, or waits for one.
 
 **Ending a spoken conversation** is judged, not matched on words: for every request from a voice device, the
 bridge asks the noise filter's classifier (Jev) alongside the answer whether the person wants the conversation to
 end ("thanks, that's all", "ok, go back to sleep", in any words and language; asking it to stop talking or wait
-does not count). When it is sure (0.8), the turn's `done` event has `end: true`: the integration lets the reply
-play and stops the device listening (`continue_conversation` off, and the device's `pi_agent_end` action, or
-`pi_agent_dismiss` when it has none).
+does not count). When it is sure (`conversation.end_p`, 0.8), the turn's `done` event has `end: true` and
+`control: "end"`, and the conversation goes into the short-term memory: the integration lets the reply
+play and stops the device listening (`continue_conversation` off, and the device's `conversation_control` action
+with `end`, else its `pi_agent_end` action, or `pi_agent_dismiss` when it has none).
 
 **Long-term memory is only added to.** With a memory package such as pi-memory, `memory_write` with mode
 `overwrite` on the long-term memory, and writing or editing `memory/MEMORY.md` as a file, are refused (the model
@@ -258,6 +268,52 @@ the integration says it on the satellite, and when it ends with a question it st
 is heard (`assist_satellite.start_conversation`). Without a voice device it becomes a notification. Every wake-up
 fires the `pi_agent_wakeup` event. Wake-ups are kept in `~/.pi/agent/va-bridge-wakeups.json`; one that was due
 while the bridge was down is done up to 30 minutes late.
+
+### Conversation threads
+
+A *thread* is one conversation as the person experiences it. Home Assistant gives a voice device a new
+`conversation_id` at every wake word and after 5 minutes without a request; the integration keeps a thread
+(`t-<12 hex>`) per voice device and per conversation, and the pi session follows the thread
+(`session_key = thread:<id>`), not Home Assistant's id:
+
+- a request in a conversation the thread already had stays in it;
+- a wake word on the same device within `conversation.rewake_continue_s` (120 s) of its last request continues
+  its thread;
+- a reply on a device within `conversation.notice_reply_s` (300 s) of a notice spoken there continues the
+  notice's thread (also when another integration delivered it: it fires the `conversation_trace` event
+  `{type: "notice", thread, satellite, route, listen, kind}`, which binds that satellite to the thread);
+- a conversation opened from a notice (`open_conversation_id`) continues the notice's thread;
+- otherwise a new thread starts. Threads are kept across restarts.
+
+Every notice (`pi_agent_notice`) carries its `thread`, and `expects_answer` when the bridge decided it; a notice
+that expects an answer is spoken with `assist_satellite.start_conversation`, so the box listens for the reply.
+
+**Continuation.** When the voice device fires the `esphome.conversation_trace` event `box.continuation` (the
+speaker went on right after the end of the turn), the next request from it within `turn.continue_window_s` +
+10 s carries `continuation: true`: the bridge answers the earlier and the new words as one request.
+
+**Control commands.** The bridge's final `done` event can carry `control`: `stop_speaking`, `resume_speaking`,
+`listen` or `end` (what "stop" meant). The integration calls the device's ESPHome action
+`conversation_control(command: string)` (commands `stop_speaking`, `resume_speaking`, `listen`, `end`, `dismiss`,
+`working`, `ready`); a device without it gets the older `pi_agent_listen`, `pi_agent_end` / `pi_agent_dismiss`,
+`pi_agent_working` actions where there is one. `end` (or the bridge's `end: true`) also turns
+`continue_conversation` off, on every surface; `listen` turns it off only when the device listens by itself.
+
+**Request fields** this integration adds to `POST /v1/turn`: `thread`, `session_key` = `thread:<id>`,
+`continuation` (only when true), and `trace` = `{thread, conversation_id, satellite, box_session?, turn?,
+tuning?}` (the ids that join the conversation trace).
+
+**Tuning.** The values above come from the shared conversation tuning (`hass.data["conversation_tuning"]`, from
+the Kattio integration's `conversation-tuning.yaml`; read on every use, so `conversation_tuning_updated` changes
+apply at once), else their defaults: `conversation.rewake_continue_s` 120, `conversation.notice_reply_s` 300,
+`conversation.noise_retry_s` 120, `turn.continue_window_s` 2, `answer.budget_s` (the option), `answer.task_check_s`
+180.
+
+**Trace events.** The integration fires `conversation_trace` bus events (`t`, `type`, `seq`, `source:
+"pi_agent"`, `tuning`, and the ids it knows) for what it decides: `voice.thread` (`thread`, `new`, `why`: `new`,
+`conversation`, `rewake` or `notice`, `session`), `voice.continuation` (`after_ms`), `voice.control` (`command`,
+`action`, `sent`), `voice.after_answer` (`continue_conversation`, `why`, `control`) and `notice` (when it announces
+a notice itself: `kind`, `route`, `thread`, `satellite`, `listen`).
 
 ### Notices, messages and prompts
 
@@ -347,6 +403,10 @@ that is not; [wygate](https://github.com/anderslaub/wygate)'s `stt_speakers` end
 - When the speaker's voice is unknown, pi first asks who is speaking (once per voice per day; "a guest" is fine)
   and remembers the answer with `voice_learn`. From then on that person's words come labelled with their name,
   and the short-term memory knows who it talked to.
+- In the middle of a conversation, an unknown voice that is the conversation's own speaker (it opened the
+  conversation, or the request says `same_speaker: true`: the turn service attributes the words to them) gets no
+  "maybe the TV / who is that?" note. `voice_learn` can name any voice id heard in this conversation, several at
+  once ("3f2a, 8536"), and its result says exactly which were remembered and which were not.
 - Tools (when `PI_BRIDGE_SPEAKER_ID_URL` points at the speaker recognition service): `voice_learn`,
   `voice_forget`, `voice_list`. The service needs `GET speakers`, `POST speakers/learn` `{voice, name}` and
   `POST speakers/forget` `{name}` (details in `bridge/src/voices.ts`).
@@ -357,10 +417,11 @@ Use the labelling endpoint only in pi's pipeline: Home Assistant's built-in inte
 ### Showing that pi is working (ESPHome satellites)
 
 When a task continues in the background, the integration fires `pi_agent_task_started`, and later
-`pi_agent_task_finished`. If the satellite is an ESPHome device whose firmware defines an API action
-`pi_agent_working` (one `bool` variable, `working`), it calls that action with `true`, and with `false`
-before the result is announced. The device can then show a "working" state instead of waiting for an
-answer. Every 3 minutes the integration asks the bridge whether each task is still running; a task that
+`pi_agent_task_finished`. If the satellite is an ESPHome device whose firmware defines the API action
+`conversation_control` (see *Conversation threads*), it is called with `working`, and with `ready` before the
+result is announced; else, with an action `pi_agent_working` (one `bool` variable, `working`), that one with
+`true` and `false`. The device can then show a "working" state instead of waiting for an
+answer. Every 3 minutes (`answer.task_check_s`) the integration asks the bridge whether each task is still running; a task that
 finished without its result arriving, or that the bridge no longer knows, is announced from there (the
 failed message), so a satellite never stays in "working":
 
@@ -412,10 +473,25 @@ refreshes stop.
 | `history` | `PI_BRIDGE_HISTORY` | true | Past conversations: the `conversation_search`, `conversation_read` and `conversation_delete` tools (delete only when asked, for good) |
 | `conversationKeepDays` | `PI_BRIDGE_CONVERSATION_KEEP_DAYS` | 30 | Saved conversations (pi's session files) are deleted after this many days without a change; 0 keeps them |
 | `autostart` | `PI_BRIDGE_AUTOSTART` | false | Start with interactive pi |
-| `earlyAnswers` | `PI_BRIDGE_EARLY_ANSWERS` | true | Start answering before the speaker is done (`POST /v1/prepare`). Turn it off (`0`) for a model server whose prompt cache suffers from answers thrown away: hybrid models such as Qwen3.5/3.6 on llama.cpp re-read the whole conversation after one |
-| `personSessions` | `PI_BRIDGE_PERSON_SESSIONS` | true | One conversation per person across voice devices (Home Assistant's session mode "per device"): a voice known by name (the speech-to-text's `[Name]` label) has its own conversation. While it is active on one device, the same person on another device is ignored (that device overheard them), and so are the same words reaching a second device within 8 s; after a quiet spell (`activeSeconds`) the conversation moves to the device they talk to. Unknown voices keep the device's conversation |
-| `activeSeconds` | `PI_BRIDGE_ACTIVE_S` | 30 | How long after the last request, or the end of the spoken answer, a person's conversation counts as active on its device |
+| `earlyAnswers` | `PI_BRIDGE_EARLY_ANSWERS` | false | Start answering before the speaker is done (`POST /v1/prepare`; tuning `answer.early`). Leave it off for a model server whose prompt cache suffers from answers thrown away: hybrid models such as Qwen3.5/3.6 on llama.cpp re-read the whole conversation after one |
 | – | `HA_TOKEN` | – | Docker: a Home Assistant long-lived access token, for an MCP server entry in pi's `~/.pi/agent/mcp.json` (`"headers": {"Authorization": "Bearer ${HA_TOKEN}"}`), so the token stays out of prompts |
+
+One conversation per person (`personSessions`, `activeSeconds`) is gone (bridge 0.11.0): the session follows the
+voice layer's thread (`session_key = thread:<id>`); the person is only metadata.
+
+**Conversation tuning.** The values that shape a conversation (timings, cutoffs) come from the conversation tuning
+(kattio-va `docs/contracts/tuning.md`), pushed with `POST /v1/tuning` and kept in `~/.pi/agent/va-bridge-tuning.json`.
+A key it does not set falls back to the setting above where there is one (`budgetSeconds` → `answer.budget_s`,
+`taskTimeoutMinutes` → `answer.task_timeout_min`, `screenThreshold` → `conversation.meant_p`,
+`screenUnknownThreshold` → `conversation.meant_unknown_retry_p`, `summaryAfterMinutes` → `memory.summary_after_min`,
+`idleMinutes` → `memory.session_idle_min`, `memoryKeepDays` → `memory.note_keep_d`, `conversationKeepDays` →
+`memory.conversations_keep_d`, `voiceAskAgainDays` → `voice.ask_again_d`, `earlyAnswers` → `answer.early`), else to
+the contract's default. The bridge's keys: `interrupt.note_max_age_s`, `conversation.end_p`, `conversation.meant_p`,
+`conversation.meant_unknown_retry_p`, `conversation.active_s`, `conversation.notice_expects_answer_p`,
+`voice.ask_again_d`, `answer.*` (`budget_s`, `slow_factor`, `mid_sentence_s`, `task_timeout_min`, `abort_settle_ms`,
+`abandoned_wait_s`, `empty_retries`, `speech_cps`, `early`, `early_keep_s`), `memory.*`, `jobs.report_wait_s`,
+`jobs.wakeup_max_late_min`, `turn.continue_window_s`, `trace.text`, `trace.keep_d`. The `jobs` section also goes to the
+hamsters runner. The bridge's trace (`agent.turn`, `agent.job`) is kept in `~/.pi/agent/va-bridge-trace/`.
 
 ### System prompt
 
@@ -452,15 +528,38 @@ pi's default tools include `bash`, `edit` and `write`. Before you connect it:
 
 All requests need `Authorization: Bearer <token>`.
 
-- `GET /v1/health` returns `{ok, ready, loading?, bridge_version, pi_version, mode, model, models_available, warning?, cwd, assistant_prompt, sessions, last_event_id}`.
-- `POST /v1/turn` takes `{text, session_key, language, conversation_id, device_id, satellite_id,
-  instructions, budget_s, reset_after_s, cwd, detach_message, busy_message}`. It streams NDJSON lines:
+- `GET /v1/health` returns `{ok, ready, loading?, bridge_version, pi_version, mode, model, models_available, warning?, cwd, assistant_prompt, sessions, last_event_id, tuning, trace_seq}`.
+- `POST /v1/turn` takes `{text, session_key, thread?, language, conversation_id, device_id, satellite_id, satellite?,
+  instructions, budget_s, reset_after_s, cwd, detach_message, busy_message, empty_message?, continuation?,
+  while_speaking?, same_speaker?, box_session?, turn?}`. The session is `session_key`, else `thread:<thread>`.
+  Everything that answers in a session (turns, own turns, wake-ups, early answers) goes one after the other; a request
+  while the session works in the background (or stays busy past the budget) is answered as a turn of its own
+  afterwards (`done` with `queued` and a `task_id`; its answer comes as `task_done` with `followup: true`).
+  `continuation: true` stops the answer started for the request before (if it is running or finished within
+  `turn.continue_window_s` + 10 s) and answers both as one request. `while_speaking: true` (or an interruption noted
+  for the session) has the decision model decide what was meant (`stop_meaning`). It streams NDJSON lines:
   - `{"t":"text","d":…}`: speech-ready text
   - `{"t":"activity","d":"bash: ls"}`
   - `{"t":"detached","task_id":…,"d":…}`
   - `{"t":"error","message":…}`
-  - `{"t":"done"}`
+  - `{"t":"done", end?, control?, queued?, task_id?, continued?}`: `control` is what the voice device should do
+    (`stop_speaking`, `resume_speaking`, `listen` or `end`); `end: true` comes with `control: "end"`; `continued` ends
+    a request whose words went on in the next one.
+
+  An empty answer is asked for again (`answer.empty_retries`), then `empty_message` (or a short default) is said. When
+  an answer is cut off (the request went away, `/v1/abort`, an error), the next prompt in that session says so and
+  about how much of it was heard.
 - `POST /v1/abort` takes `{session_key}`.
+- `POST /v1/decide` takes `{question, context?, text, readings?, silence_ms?}` and returns `{p}`, or
+  `{readings: [{reading, p}]}` (most probable first) when readings are given or for `stop_meaning` (readings
+  `stop_media`, `quiet_listen`, `end`, `nothing`). Questions: `turn_end`, `continuation`, `interruption`,
+  `meant_for_me`, `end`, `stop_meaning`, `expects_answer`; `context` is the assistant's last answer. 404 without a
+  decision model. The assistant has the same as a tool, `weigh_readings(text, readings[])`.
+- `GET /v1/tuning` returns the tuning in effect `{version, hash, tuning}`; `POST /v1/tuning` takes the same and
+  returns `{ok: true, hash}`.
+- `GET /v1/trace?since=<seq>` returns `{seq, events}`: `agent.turn` (with `thread`, `conversation_id`, `satellite`,
+  `session`, `notes`, `screen`, `end_p`, `decision_queries`, `timing`, `tools`, `detached`, `empty_retry`, `aborted`,
+  `control`, `outcome`) and `agent.job` (`job`, `job_type`, `model`, `queued_ms`, `run_ms`, `status`, `reported`).
 - `POST /v1/prompt` takes `{text | file, only_if_idle?, person?, title?, language?, data?}` and returns `{started, reason?,
   conversation_id?}` at once; the answer is a notice of kind `prompt` (see *Prompts run by automations*).
 - `POST /v1/turn-check` takes `{text, silence_ms}` and returns `{complete: probability}`: has the speaker finished?
@@ -473,13 +572,17 @@ All requests need `Authorization: Bearer <token>`.
   conversation used last, within two minutes), but what it says and every tool call wait. When Home Assistant's request arrives with the same words
   (one word in ten may differ), that answer is adopted and streams straight away; other words, a request judged
   as noise, or nothing within 20 s, and it is thrown away: the session is rewound (a new one is deleted).
-- `POST /v1/interruptions` takes `{who?, text, heard_part?}`: a turn detection service says the assistant was
-  interrupted. The next request (within a minute) gets a note in front: who interrupted, what they said, and where
-  the answer was cut off.
-- `GET /v1/tasks/<task_id>` returns `{task_id, state: running|done|failed, seconds, tool?, text?, error?}` (404 if unknown).
+- `POST /v1/interruptions` takes `{who?, text, heard_part?, session_key?, thread?, conversation_id?, satellite_id?}`:
+  a turn detection service says the assistant was interrupted. The next request in that conversation (within
+  `interrupt.note_max_age_s`) gets a note in front: who interrupted, what they said, and where the answer was cut off.
+  Without ids it goes to the conversation answering now (else the one used last). Returns `{ok, session_key?}`.
+- `GET /v1/tasks/<task_id>` returns `{task_id, state: running|done|failed, seconds, tool?, text?, error?}` (404 if unknown;
+  a request waiting for its busy conversation counts as running).
 - `GET /v1/events?since=<id>` streams NDJSON events and pings every 15 s: `task_done` / `task_failed` (with
-  `satellite_id`, `text`, `error`, `person`, `quiet_s`, `open_conversation_id`), `wakeup`, and `notice` (`kind`
-  `hamster`, `prompt` or `message`; the fields are those of `pi_agent_notice` above), and `hamster` (`phase` `started`
+  `satellite_id`, `text`, `error`, `person`, `quiet_s`, `open_conversation_id`, `thread`, `expects_answer`,
+  `followup`), `wakeup` (also with `thread` and `expects_answer`), and `notice` (`kind`
+  `hamster`, `prompt` or `message`; the fields are those of `pi_agent_notice` above, plus `thread` and
+  `expects_answer`: the decision model's verdict, cutoff `conversation.notice_expects_answer_p`), and `hamster` (`phase` `started`
   or `done`, the fields of the `pi_agent_hamster_*` events). With `&detail=1` also the hamsters' steps (`phase`
   `step`): live only, without an id, not replayed.
 

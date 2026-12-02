@@ -42,7 +42,7 @@ async def test_options_flow(hass: HomeAssistant, setup_entry) -> None:
             CONF_BUDGET: 30,
             CONF_SESSION_MODE: "per_device",
             "reset_hours": 2,
-            "announce": False,
+            "announce": "off",
             "detach_message": "Working on it.",
             "busy_message": "Busy.",
         },

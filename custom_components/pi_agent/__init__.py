@@ -10,7 +10,7 @@ from typing import Any
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_TOKEN, CONF_URL, Platform
-from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.core import Event, HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -18,9 +18,9 @@ from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
 from .client import BridgeAuthError, BridgeError, PiBridgeClient
-from . import debug, hamsters
+from . import debug, hamsters, trace, tuning
+from .announce import announce_enabled
 from .const import (
-    CONF_ANNOUNCE,
     CONF_FAILED_MESSAGE,
     DEFAULT_OPTIONS,
     DOMAIN,
@@ -32,6 +32,7 @@ from .const import (
     TASK_CHECK_SECONDS,
 )
 from .satellite import async_set_loading, async_set_working, pi_pipeline, tts_media_id
+from .threads import Threads, satellite_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +68,8 @@ class PiAgentData:
     # noise filter: conversation_id -> {"at": monotonic time, "heard": text, "said": remark} after a remark about
     # background noise, so the answer to it is screened too
     noise: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # conversation threads per voice device and conversation (threads.py)
+    threads: Threads | None = None  # type: ignore[assignment]
 
 
 type PiAgentConfigEntry = ConfigEntry[PiAgentData]
@@ -131,7 +134,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: PiAgentConfigEntry) -> b
     except BridgeError as err:
         raise ConfigEntryNotReady(str(err)) from err
 
-    entry.runtime_data = PiAgentData(client=client)
+    threads = Threads(hass, entry.entry_id)
+    await threads.async_load()
+    entry.runtime_data = PiAgentData(client=client, threads=threads)
+    _async_follow_traces(hass, entry)
     entry.async_create_background_task(
         hass,
         _async_listen_for_tasks(hass, entry, client, info.get("last_event_id")),
@@ -149,7 +155,50 @@ async def async_setup_entry(hass: HomeAssistant, entry: PiAgentConfigEntry) -> b
 
 async def async_unload_entry(hass: HomeAssistant, entry: PiAgentConfigEntry) -> bool:
     """Unload a config entry."""
+    if entry.runtime_data.threads is not None:
+        await entry.runtime_data.threads.async_save()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+def _async_follow_traces(hass: HomeAssistant, entry: PiAgentConfigEntry) -> None:
+    """Follow the voice devices' trace events (box session, turn, continuation), the notices another integration
+    delivered (a reply continues the notice's thread), and changes of the shared tuning."""
+    threads = entry.runtime_data.threads
+
+    @callback
+    def box_trace(event: Event) -> None:
+        data = event.data
+        if not (satellite := satellite_key(hass, data.get("satellite"), data.get("device_id"))):
+            return
+        threads.box_event(satellite, dict(data))
+        if data.get("type") == "box.continuation":
+            debug.log(hass, entry, f"The speaker went on ({satellite}, {data.get('after_ms')} ms after the end of the turn)", logbook=False)
+
+    @callback
+    def notice_trace(event: Event) -> None:
+        data = event.data
+        if data.get("type") != trace.NOTICE or data.get("source") == "pi_agent" or not data.get("thread"):
+            return
+        threads.bind_notice(
+            data.get("satellite"),
+            str(data["thread"]),
+            [data.get("conversation_id"), data.get("open_conversation_id")],
+        )
+        debug.log(
+            hass,
+            entry,
+            f"Notice delivered ({data.get('route')}, {data.get('satellite') or 'no device'}): a reply continues "
+            f"thread {data['thread']}",
+            logbook=False,
+        )
+
+    @callback
+    def tuning_updated(event: Event) -> None:
+        debug.log(hass, entry, f"Conversation tuning {event.data.get('hash') or ''} in effect", logbook=False)
+
+    entry.async_on_unload(hass.bus.async_listen(trace.EVENT_BOX_TRACE, box_trace))
+    entry.async_on_unload(hass.bus.async_listen(trace.EVENT_TRACE, notice_trace))
+    entry.async_on_unload(hass.bus.async_listen(tuning.EVENT_TUNING_UPDATED, tuning_updated))
 
 
 async def _async_listen_for_tasks(
@@ -215,7 +264,7 @@ async def _async_watch_tasks(
     result reaching us (the event stream dropped), or one it no longer knows (it restarted), is delivered
     from here, so the satellite stops showing "working" and says what happened."""
     while True:
-        await asyncio.sleep(TASK_CHECK_SECONDS)
+        await asyncio.sleep(tuning.seconds(hass, tuning.TASK_CHECK_S, TASK_CHECK_SECONDS))
         for task_id, meta in list(entry.runtime_data.tasks.items()):
             try:
                 status = await client.task(task_id)
@@ -274,7 +323,7 @@ async def _async_deliver(
             "seconds": event.get("seconds"),
         },
     )
-    _fire_notice(hass, "task", event, text, success=not failed)
+    thread = _fire_notice(hass, entry, "task", event, text, success=not failed)
     seconds = event.get("seconds")
     debug.log(
         hass,
@@ -287,10 +336,9 @@ async def _async_deliver(
     # The face stops showing "working" (ESPHome devices with a pi_agent_working action)
     if used := await async_set_working(hass, satellite, event.get("device_id"), False):
         debug.log(hass, entry, f"esphome.{used}: working = false", logbook=False)
-    options = {**DEFAULT_OPTIONS, **entry.options}
-    if not options[CONF_ANNOUNCE]:
+    if not announce_enabled(hass, entry):
         return
-    if await _async_speak(hass, entry, satellite, text):
+    if await _async_speak(hass, entry, satellite, text, _listen_context(event, "task", text), thread=thread, kind="task"):
         return
     persistent_notification.async_create(hass, text, title=entry.title)
 
@@ -301,10 +349,12 @@ async def _async_speak(
     satellite: str | None,
     text: str,
     listen_context: str | None = None,
+    thread: str | None = None,
+    kind: str | None = None,
 ) -> bool:
     """Say the text on the satellite in the voice of the assistant that uses pi. With listen_context, listen for an
     answer afterwards (start a conversation; the context goes to pi as an extra instruction). False when it could
-    not be spoken."""
+    not be spoken. A reply on that satellite (within conversation.notice_reply_s) continues the thread."""
     if not satellite or (state := hass.states.get(satellite)) is None:
         return False
     data: dict[str, Any] = {"preannounce": False}
@@ -347,6 +397,9 @@ async def _async_speak(
     except Exception:  # noqa: BLE001 - the caller falls back to a notification
         _LOGGER.warning("Could not %s on %s", service, satellite, exc_info=True)
         return False
+    if thread:
+        entry.runtime_data.threads.bind_notice(satellite, thread)
+    trace.fire(hass, trace.NOTICE, kind=kind, route="box", thread=thread, satellite=satellite, listen=listen)
     return True
 
 
@@ -362,16 +415,16 @@ async def _async_wakeup(hass: HomeAssistant, entry: PiAgentConfigEntry, event: d
         {"text": text, "note": event.get("note"), "satellite_id": satellite, "device_id": event.get("device_id")},
     )
     debug.log(hass, entry, f"Wake-up ({satellite or event.get('device_id') or 'no device'}): {text}")
-    _fire_notice(hass, "wakeup", event, text)
-    if not {**DEFAULT_OPTIONS, **entry.options}[CONF_ANNOUNCE]:
+    thread = _fire_notice(hass, entry, "wakeup", event, text)
+    if not announce_enabled(hass, entry):
         return
     context = None
-    if text.endswith("?"):
+    if _expects_answer(event, text):
         context = (
             f"You just spoke up by yourself, at a time you had set (your note: {event.get('note')}), "
             f"and said: {text}"
         )
-    if await _async_speak(hass, entry, satellite, text, context):
+    if await _async_speak(hass, entry, satellite, text, context, thread=thread, kind="wakeup"):
         return
     persistent_notification.async_create(hass, text, title=entry.title)
 
@@ -391,11 +444,43 @@ NOTICE_FIELDS = (
     "title",
     "prompt",
     "started_by",
+    "thread",
+    "expects_answer",
 )
 
 
-def _fire_notice(hass: HomeAssistant, kind: str, event: dict[str, Any], text: str, success: bool = True) -> None:
-    """One event for everything the assistant says by itself, whatever the bridge called it."""
+def _expects_answer(event: dict[str, Any], text: str) -> bool:
+    """The bridge's verdict (expects_answer); from an older bridge, a wake-up's question."""
+    if event.get("expects_answer") is not None:
+        return bool(event["expects_answer"])
+    return event.get("t") == "wakeup" and text.rstrip().endswith("?")
+
+
+def _listen_context(event: dict[str, Any], kind: str, text: str) -> str | None:
+    """With a notice that expects an answer: the extra instruction for the conversation that listens for it."""
+    if not _expects_answer(event, text):
+        return None
+    return f"You just spoke up by yourself ({kind}) and said: {text}"
+
+
+def _fire_notice(
+    hass: HomeAssistant,
+    entry: PiAgentConfigEntry,
+    kind: str,
+    event: dict[str, Any],
+    text: str,
+    success: bool = True,
+) -> str | None:
+    """One event for everything the assistant says by itself, whatever the bridge called it. With its thread (the
+    bridge's, else the thread of its conversation), whose conversations it remembers. Returns the thread."""
+    threads = entry.runtime_data.threads
+    thread = event.get("thread") or threads.thread_of(event.get("conversation_id")) or threads.thread_of(
+        event.get("open_conversation_id")
+    )
+    if thread:
+        event = {**event, "thread": thread}
+        # a reply in the notice's conversation (a page opening open_conversation_id) continues the thread
+        threads.bind_notice(None, str(thread), [event.get("conversation_id"), event.get("open_conversation_id")])
     data: dict[str, Any] = {"kind": kind, "text": text, "success": success}
     data.update({k: event.get(k) for k in NOTICE_FIELDS if event.get(k) is not None})
     if kind == "wakeup" and event.get("wakeup_id"):
@@ -403,6 +488,7 @@ def _fire_notice(hass: HomeAssistant, kind: str, event: dict[str, Any], text: st
     elif event.get("ref"):
         data["ref"] = event["ref"]
     hass.bus.async_fire(EVENT_NOTICE, data)
+    return str(thread) if thread else None
 
 
 async def _async_notice(hass: HomeAssistant, entry: PiAgentConfigEntry, event: dict[str, Any]) -> None:
@@ -412,12 +498,14 @@ async def _async_notice(hass: HomeAssistant, entry: PiAgentConfigEntry, event: d
     if not text:
         return
     kind = str(event.get("kind") or "notice")
-    _fire_notice(hass, kind, event, text)
+    thread = _fire_notice(hass, entry, kind, event, text)
     satellite = event.get("satellite_id")
     debug.log(hass, entry, f"Notice, {kind} ({satellite or event.get('to') or event.get('person') or 'no one'}): {text}")
-    if not {**DEFAULT_OPTIONS, **entry.options}[CONF_ANNOUNCE]:
+    if not announce_enabled(hass, entry):
         return
-    if kind != "message" and await _async_speak(hass, entry, satellite, text):
+    if kind != "message" and await _async_speak(
+        hass, entry, satellite, text, _listen_context(event, kind, text), thread=thread, kind=kind
+    ):
         return
     title = f"{entry.title}: message for {event['to']}" if kind == "message" and event.get("to") else entry.title
     if kind == "prompt" and event.get("title"):

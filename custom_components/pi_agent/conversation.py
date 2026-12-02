@@ -15,7 +15,7 @@ from homeassistant.helpers import intent, llm, template
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import PiAgentConfigEntry, debug
+from . import PiAgentConfigEntry, debug, trace, tuning
 from .client import BridgeError, PiBridgeClient
 from .const import (
     CONF_BUDGET,
@@ -23,7 +23,6 @@ from .const import (
     CONF_DETACH_MESSAGE,
     CONF_MEDIA_PLAYERS,
     CONF_NOISE_FILTER,
-    CONF_CONVERSATION,
     CONF_PROMPT,
     CONF_RESET_HOURS,
     CONF_SESSION_MODE,
@@ -34,7 +33,17 @@ from .const import (
     NOISE_RETRY_SECONDS,
     SESSION_PER_DEVICE,
 )
-from .satellite import async_dismiss, async_end, async_listen, async_set_working, media_now
+from .satellite import (
+    DISMISS,
+    END,
+    LISTEN,
+    RESUME_SPEAKING,
+    STOP_SPEAKING,
+    async_control,
+    async_set_working,
+    media_now,
+)
+from .threads import WHY_NEW, satellite_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -106,7 +115,8 @@ class PiAgentConversationEntity(
             "device_id": user_input.device_id,
             "satellite_id": user_input.satellite_id,
             "instructions": "\n\n".join(instructions),
-            "budget_s": options[CONF_BUDGET],
+            # the shared tuning's answer.budget_s, else the option
+            "budget_s": _number(tuning.get(self.hass, tuning.BUDGET_S, options[CONF_BUDGET])),
             "detach_message": options[CONF_DETACH_MESSAGE],
             "busy_message": options[CONF_BUSY_MESSAGE],
             # the assistant's sense of time (the bridge host often runs UTC)
@@ -118,6 +128,7 @@ class PiAgentConversationEntity(
             request["session_key"] = f"device:{source}"
             request["reset_after_s"] = int(float(options[CONF_RESET_HOURS]) * 3600)
         else:
+            # the thread's session (set in _add_thread); HA's own id only if no thread could be chosen
             request["session_key"] = f"conversation:{chat_log.conversation_id}"
         if workspace := options[CONF_WORKSPACE]:
             request["cwd"] = workspace
@@ -131,6 +142,62 @@ class PiAgentConversationEntity(
             if media is not None:
                 request["media"] = media
         return request
+
+    def _add_thread(
+        self,
+        request: dict[str, Any],
+        user_input: conversation.ConversationInput,
+        chat_log: conversation.ChatLog,
+    ) -> _Where:
+        """Choose the request's thread (threads.py): it decides the agent's session. With the trace ids, and the
+        continuation flag when the device said the speaker went on."""
+        threads = self.entry.runtime_data.threads
+        satellite = satellite_key(self.hass, user_input.satellite_id, user_input.device_id)
+        thread, why = threads.resolve(satellite, chat_log.conversation_id)
+        where = _Where(thread, satellite, chat_log.conversation_id)
+        request["thread"] = thread
+        if request["session_key"].startswith("conversation:"):
+            request["session_key"] = f"thread:{thread}"
+        ids = threads.trace_ids(satellite)
+        request["trace"] = {
+            "thread": thread,
+            "conversation_id": chat_log.conversation_id,
+            "satellite": satellite,
+            **ids,
+            "tuning": tuning.tuning_hash(self.hass),
+        }
+        request["trace"] = {k: v for k, v in request["trace"].items() if v is not None}
+        # the bridge reads the device and the box's ids at the top level too (its agent.turn trace event)
+        if satellite:
+            request["satellite"] = satellite
+        request.update(ids)
+        trace.fire(
+            self.hass,
+            trace.THREAD,
+            thread=thread,
+            new=why == WHY_NEW,
+            why=why,
+            conversation_id=chat_log.conversation_id,
+            satellite=satellite,
+            session=request["session_key"],
+            **ids,
+        )
+        while_speaking = threads.take_while_speaking(satellite)
+        if (continued := threads.take_continuation(satellite)) is not None:
+            request["continuation"] = True
+            trace.fire(
+                self.hass,
+                trace.CONTINUATION,
+                thread=thread,
+                conversation_id=chat_log.conversation_id,
+                satellite=satellite,
+                after_ms=continued.get("after_ms"),
+                **ids,
+            )
+        elif while_speaking:
+            # said over the assistant's voice: the bridge weighs what it meant (stop_meaning)
+            request["while_speaking"] = True
+        return where
 
     async def _user_name(self, user_input: conversation.ConversationInput) -> str | None:
         """The name of the Home Assistant user who sent it (the app, a dashboard, the Kattio page). Voice devices
@@ -158,7 +225,8 @@ class PiAgentConversationEntity(
             return
         noise = self.entry.runtime_data.noise
         now = time.monotonic()
-        for conv_id in [c for c, n in noise.items() if now - n["at"] > NOISE_RETRY_SECONDS]:
+        retry_s = tuning.seconds(self.hass, tuning.NOISE_RETRY_S, NOISE_RETRY_SECONDS)
+        for conv_id in [c for c, n in noise.items() if now - n["at"] > retry_s]:
             del noise[conv_id]
         if previous := noise.pop(chat_log.conversation_id, None):
             request["screen"] = "retry"
@@ -177,6 +245,7 @@ class PiAgentConversationEntity(
             request = self._build_request(user_input, chat_log)
         except TemplateError as err:
             return _error_result(user_input, chat_log, f"Sorry, I had a problem with my template: {err}")
+        where = self._add_thread(request, user_input, chat_log)
         if name := await self._user_name(user_input):
             # who is writing (or talking in the Home Assistant app): the assistant can't tell from the words
             request["user"] = {"name": name}
@@ -199,8 +268,9 @@ class PiAgentConversationEntity(
             if turn.tools:
                 debug.log(self.hass, self.entry, f"pi used ({source}): {'; '.join(turn.tools)}", logbook=False)
 
+        self.entry.runtime_data.threads.touch(where.satellite, where.conversation_id, where.thread)
         if turn.screened:
-            return await self._screened_result(user_input, chat_log, turn, source)
+            return await self._screened_result(user_input, chat_log, turn, source, where)
 
         if debug.enabled(self.entry):
             debug.log(self.hass, self.entry, f"Timing ({source}): {debug.timing_summary(turn.timeline())}")
@@ -216,22 +286,69 @@ class PiAgentConversationEntity(
             f"pi answered ({source}){' and works on in the background' if turn.detached else ''}: "
             f"{''.join(turn.reply).strip()}",
         )
-        if not isinstance(chat_log.content[-1], conversation.AssistantContent):
+        if isinstance(chat_log.content[-1], conversation.AssistantContent):
+            result = conversation.async_get_result_from_chat_log(user_input, chat_log)
+        elif turn.control:
+            # a control verdict without words (be quiet and listen, or stop)
+            response = intent.IntentResponse(language=user_input.language)
+            response.async_set_speech("")
+            result = conversation.ConversationResult(response=response, conversation_id=chat_log.conversation_id)
+        else:
             return _error_result(user_input, chat_log, "Sorry, pi did not answer.")
-        result = conversation.async_get_result_from_chat_log(user_input, chat_log)
-        if turn.end:
+        control = turn.control
+        if turn.end or control == END:
             # The person ended the conversation ("thanks, that's all"): the reply, then no more listening
-            used = await async_end(self.hass, user_input.satellite_id, user_input.device_id)
+            used = await self._control(user_input, where, END)
             debug.log(
                 self.hass,
                 self.entry,
                 f"The speaker ended the conversation ({source}){f' (esphome.{used})' if used else ''}",
             )
-            result.continue_conversation = False
-            return result
-        if {**DEFAULT_OPTIONS, **self.entry.options}[CONF_CONVERSATION] and not turn.detached:
-            # A conversation: the voice device listens again after every answer. Saying nothing ends it.
-            result.continue_conversation = True
+            return self._after_answer(result, where, False, "end", control)
+        if control == LISTEN:
+            # Be quiet and listen (what "stop" meant): the device listens again by itself when it can
+            used = await self._control(user_input, where, LISTEN)
+            return self._after_answer(result, where, not used, "listen", control)
+        if control in (STOP_SPEAKING, RESUME_SPEAKING):
+            await self._control(user_input, where, control)
+        # Multi-turn always: the device listens again after every answer (also when the work goes on in the
+        # background); saying nothing ends it
+        return self._after_answer(result, where, True, "detached" if turn.detached else "answered", control)
+
+    async def _control(self, user_input: conversation.ConversationInput, where: _Where, command: str) -> str | None:
+        """Send a control command to the voice device (conversation_control, or the older pi_agent_* action)."""
+        used = await async_control(self.hass, user_input.satellite_id, user_input.device_id, command)
+        trace.fire(
+            self.hass,
+            trace.CONTROL,
+            command=command,
+            action=f"esphome.{used}" if used else None,
+            sent=used is not None,
+            thread=where.thread,
+            conversation_id=where.conversation_id,
+            satellite=where.satellite,
+        )
+        return used
+
+    def _after_answer(
+        self,
+        result: conversation.ConversationResult,
+        where: _Where,
+        listen: bool,
+        why: str,
+        control: str | None = None,
+    ) -> conversation.ConversationResult:
+        result.continue_conversation = listen
+        trace.fire(
+            self.hass,
+            trace.AFTER_ANSWER,
+            thread=where.thread,
+            conversation_id=where.conversation_id,
+            satellite=where.satellite,
+            continue_conversation=listen,
+            why=why,
+            control=control,
+        )
         return result
 
     async def _screened_result(
@@ -240,6 +357,7 @@ class PiAgentConversationEntity(
         chat_log: conversation.ChatLog,
         turn: _Turn,
         source: str,
+        where: _Where,
     ) -> conversation.ConversationResult:
         """The text was background noise: say the remark and listen, listen without a word, or end quietly."""
         response = intent.IntentResponse(language=user_input.language)
@@ -256,12 +374,15 @@ class PiAgentConversationEntity(
         if turn.screened == "noise":
             debug.log(self.hass, self.entry, f"Background noise? ({source}) pi said: {remark}")
             response.async_set_speech(remark)
-            return conversation.ConversationResult(
-                response=response, conversation_id=chat_log.conversation_id, continue_conversation=True
+            return self._after_answer(
+                conversation.ConversationResult(response=response, conversation_id=chat_log.conversation_id),
+                where,
+                True,
+                "noise",
             )
         if turn.screened == "listen":
             # Nothing to say: the device listens again by itself (an empty reply ends a pipeline run for good)
-            used = await async_listen(self.hass, user_input.satellite_id, user_input.device_id)
+            used = await self._control(user_input, where, LISTEN)
             debug.log(
                 self.hass,
                 self.entry,
@@ -269,11 +390,14 @@ class PiAgentConversationEntity(
                 f"{f'listens (esphome.{used})' if used else 'the conversation ends (no listen action on the device)'}",
             )
             response.async_set_speech("")
-            return conversation.ConversationResult(
-                response=response, conversation_id=chat_log.conversation_id, continue_conversation=False
+            return self._after_answer(
+                conversation.ConversationResult(response=response, conversation_id=chat_log.conversation_id),
+                where,
+                False,
+                "noise_listen",
             )
         # Noise again: stop listening without a word (and end the device's own chat mode, if it has one)
-        used = await async_dismiss(self.hass, user_input.satellite_id, user_input.device_id)
+        used = await self._control(user_input, where, DISMISS)
         debug.log(
             self.hass,
             self.entry,
@@ -281,8 +405,11 @@ class PiAgentConversationEntity(
             f"{f' (esphome.{used})' if used else ''}",
         )
         response.async_set_speech("")
-        return conversation.ConversationResult(
-            response=response, conversation_id=chat_log.conversation_id, continue_conversation=False
+        return self._after_answer(
+            conversation.ConversationResult(response=response, conversation_id=chat_log.conversation_id),
+            where,
+            False,
+            "noise_dismiss",
         )
 
     async def _transform_stream(
@@ -303,6 +430,9 @@ class PiAgentConversationEntity(
                     turn.screened = str(event["screened"])
                 if kind == "done" and event.get("end"):
                     turn.end = True
+                if kind == "done" and event.get("control"):
+                    # what the bridge decided was meant (stop_meaning): stop_speaking, resume_speaking, listen, end
+                    turn.control = str(event["control"])
             if kind == "text":
                 if text := event.get("d"):
                     spoke = spoke or bool(text.strip())
@@ -331,6 +461,7 @@ class PiAgentConversationEntity(
                         "device_id": user_input.device_id,
                         "conversation_id": request.get("conversation_id"),
                         "session_id": event.get("session_id"),
+                        "thread": request.get("thread"),
                     }
                 # pi carries on in the background: the voice device can show that (instead of waiting for
                 # an answer), until the result is announced
@@ -340,6 +471,7 @@ class PiAgentConversationEntity(
                         "satellite_id": user_input.satellite_id,
                         "device_id": user_input.device_id,
                         "conversation_id": request.get("conversation_id"),
+                        "thread": request.get("thread"),
                     },
                 )
                 if used := await async_set_working(
@@ -364,6 +496,9 @@ class _Turn:
         # noise filter verdict from the bridge: "noise" (a remark was made), "listen" (nothing said, listen on)
         # or "dismiss" (end quietly)
         self.screened: str | None = None
+        # a control command for the voice device from the bridge's final answer (stop_speaking, resume_speaking,
+        # listen, end)
+        self.control: str | None = None
         # (seconds since the request, text) as each piece arrived from the bridge
         self.texts: list[tuple[float, str]] = []
         # the bridge's own timing (ms since it got the request), from its done/detached event
@@ -374,6 +509,22 @@ class _Turn:
 
     def timeline(self) -> dict[str, Any]:
         return {"total": self.elapsed(), "texts": [t for t, _ in self.texts], "bridge": self.bridge}
+
+
+class _Where:
+    """Where a request came from and which thread it went to."""
+
+    def __init__(self, thread: str, satellite: str | None, conversation_id: str) -> None:
+        self.thread = thread
+        self.satellite = satellite
+        self.conversation_id = conversation_id
+
+
+def _number(value: Any) -> Any:
+    """A whole float as an int (15.0 -> 15), for the request."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
 
 
 def _error_result(

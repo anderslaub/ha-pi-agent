@@ -12,6 +12,8 @@ export interface HamsterType {
   name: string;
   /** what it does and when to send it: the assistant chooses by this */
   description: string;
+  /** one short line for the type index in the assistant's prompt (default: the description's first sentence) */
+  index: string;
   /** "provider/model" specs, tried in this order: chat models (an LLM with tools), or image models (the hamster
    *  is the image model: its task and prompt are the image's description) */
   models: string[];
@@ -73,6 +75,7 @@ export function parseType(file: string, text: string): HamsterType | string {
   return {
     name,
     description,
+    index: indexLine(String(fm.index ?? "").trim() || description),
     models,
     imageModels: list(fm.image_models),
     thinking: fm.thinking ? String(fm.thinking) : undefined,
@@ -110,7 +113,16 @@ export function loadTypes(dirs: string[]): TypesResult {
       }
       const t = parseType(file, text);
       if (typeof t === "string") errors.push(t);
-      else types.set(t.name, t);
+      else {
+        types.set(t.name, t);
+        const unknown = unknownFields(t.report);
+        if (unknown.length) {
+          errors.push(
+            `${file}: the report uses ${unknown.map((u) => `{${u}}`).join(", ")}, which is never filled in (it is left ` +
+              `out): only ${REPORT_FIELDS.map((f) => `{${f}}`).join(" ")} are. Put such details in the result instead.`,
+          );
+        }
+      }
     }
   }
   return { types, errors };
@@ -136,25 +148,70 @@ export function systemPrompt(t: HamsterType, now: string, folder?: string): stri
 export const REPORT_FIELDS = ["name", "id", "status", "task", "result", "error", "files"] as const;
 export type ReportValues = Record<(typeof REPORT_FIELDS)[number], string>;
 
-export const DEFAULT_REPORT = "[Hamster {name}, job {id}: done]\nTask: {task}\nResult:\n{result}\nFiles: {files}";
+/** Result only: the chat gets the job's header and its result, nothing it already knows (the task) */
+export const DEFAULT_REPORT = "[Hamster {name}, job {id}: done]\n{result}\nFiles: {files}";
 
-/** The report with the job's values in place; a line whose placeholders are all empty is left out */
+const PLACEHOLDER = /\{(\w+)\}/g;
+
+/** Placeholders in a report that are never filled ({room}, ...) */
+export function unknownFields(template: string): string[] {
+  const out = new Set<string>();
+  for (const m of template.matchAll(PLACEHOLDER)) if (!(REPORT_FIELDS as readonly string[]).includes(m[1])) out.add(m[1]);
+  return [...out];
+}
+
+/** A line with a placeholder taken out: no double spaces, no dangling separator before a bracket or the end */
+function tidy(line: string): string {
+  return line
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/([(\[])\s*[-–—:,]?\s*/g, "$1")
+    .replace(/\s*[-–—:,]\s*(?=[)\]]|$)/g, "")
+    .replace(/\s+[-–—]\s+(?=[(\[])/g, " ")
+    .replace(/\s+([)\],.:;])/g, "$1")
+    .replace(/\(\)|\[\]/g, "")
+    .trim();
+}
+
+/**
+ * The report with the job's values in place. A line whose placeholders are all empty is left out; a placeholder
+ * that is never filled ({room}: not a report field) counts as empty and is taken out, so no braces reach the chat.
+ */
 export function renderReport(template: string, v: ReportValues): string {
   const lines: string[] = [];
   for (const line of (template || DEFAULT_REPORT).split("\n")) {
     let used = 0;
     let filled = 0;
-    const out = line.replace(/\{(\w+)\}/g, (m, k: string) => {
-      if (!(REPORT_FIELDS as readonly string[]).includes(k)) return m;
+    let dropped = false;
+    const out = line.replace(PLACEHOLDER, (_m, k: string) => {
       used++;
+      if (!(REPORT_FIELDS as readonly string[]).includes(k)) {
+        dropped = true;
+        return "";
+      }
       const val = v[k as keyof ReportValues];
       if (val) filled++;
       return val;
     });
     if (used && !filled) continue;
-    lines.push(out);
+    lines.push(dropped ? tidy(out) : out);
   }
   return lines.join("\n").trim();
+}
+
+/** One short line: the text's first sentence, at most 90 characters */
+export function indexLine(text: string): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  const first = one.match(/^.+?[.!?](?=\s|$)/)?.[0] ?? one;
+  const line = first.replace(/[.!?]$/, "");
+  return line.length > 90 ? `${line.slice(0, 89).replace(/\s+\S*$/, "")}…` : line;
+}
+
+/**
+ * The type index for the assistant's prompt: one line per type, so it picks a type without reading any file.
+ * Empty when there are none.
+ */
+export function typeIndex(types: Iterable<HamsterType>): string {
+  return [...types].map((t) => `- ${t.name}: ${t.index}`).join("\n");
 }
 
 /** What an image model gets (a type whose model is an image model): its prompt with {task} in place, or the task

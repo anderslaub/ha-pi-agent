@@ -32,7 +32,11 @@ async def test_streamed_reply(hass: HomeAssistant, bridge, setup_entry) -> None:
     assert sent["text"] == "hi"
     assert sent["language"] == "en"
     assert sent["device_id"] == "dev1"
-    assert sent["session_key"] == f"conversation:{result.conversation_id}"
+    # the session follows the conversation's thread, not Home Assistant's id
+    assert sent["thread"].startswith("t-") and len(sent["thread"]) == 14
+    assert sent["session_key"] == f"thread:{sent['thread']}"
+    assert sent["trace"]["thread"] == sent["thread"]
+    assert sent["trace"]["conversation_id"] == result.conversation_id
     assert sent["budget_s"] == 15
     assert sent["time_zone"] == hass.config.time_zone
     assert "user" not in sent  # no Home Assistant user (as from a voice device)
@@ -94,7 +98,8 @@ async def test_background_task_is_announced(hass: HomeAssistant, bridge, setup_e
     ]
     result = await _say(hass, "research cats", satellite_id="assist_satellite.kattio_box_1")
     assert result.response.speech["plain"]["speech"] == "Let me look into that. I'm on it."
-    assert result.continue_conversation is False
+    # multi-turn always: the person may go on talking while the work goes on (saying nothing ends it)
+    assert result.continue_conversation is True
 
     await bridge.events.put(
         {"t": "task_done", "id": 1, "satellite_id": "assist_satellite.kattio_box_1", "text": "Cats sleep a lot."}

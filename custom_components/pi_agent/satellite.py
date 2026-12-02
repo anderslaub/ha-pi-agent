@@ -33,6 +33,27 @@ def _device_id(hass: HomeAssistant, satellite_id: str | None, device_id: str | N
     return device_id
 
 
+# The neutral control action (iteration 1 firmware): conversation_control(command: string), one of these commands.
+CONTROL_ACTION = "conversation_control"
+STOP_SPEAKING = "stop_speaking"
+RESUME_SPEAKING = "resume_speaking"
+LISTEN = "listen"
+END = "end"
+DISMISS = "dismiss"
+WORKING = "working"
+READY = "ready"
+CONTROL_COMMANDS = (STOP_SPEAKING, RESUME_SPEAKING, LISTEN, END, DISMISS, WORKING, READY)
+
+# Older firmware: the pi_agent_* actions, tried in order when the device has no conversation_control
+_FALLBACKS: dict[str, list[tuple[str, dict[str, Any]]]] = {
+    LISTEN: [(LISTEN_ACTION, {})],
+    END: [(END_ACTION, {}), (DISMISS_ACTION, {})],
+    DISMISS: [(DISMISS_ACTION, {})],
+    WORKING: [(WORKING_ACTION, {"working": True})],
+    READY: [(WORKING_ACTION, {"working": False})],
+}
+
+
 def esphome_working_service(
     hass: HomeAssistant, satellite_id: str | None, device_id: str | None
 ) -> str | None:
@@ -62,57 +83,45 @@ def esphome_service(
     return None
 
 
+async def async_control(
+    hass: HomeAssistant, satellite_id: str | None, device_id: str | None, command: str
+) -> str | None:
+    """Send a control command to the voice device: its conversation_control action, else the older pi_agent_*
+    action that does the same. Returns the action used (None: the device has neither, or the call failed)."""
+    calls: list[tuple[str, dict[str, Any]]] = [(CONTROL_ACTION, {"command": command})]
+    calls += _FALLBACKS.get(command, [])
+    for action, data in calls:
+        if not (service := esphome_service(hass, satellite_id, device_id, action)):
+            continue
+        try:
+            await hass.services.async_call("esphome", service, data, blocking=True)
+        except Exception:  # noqa: BLE001 - a device that does not react must never break the conversation
+            _LOGGER.warning("Could not call esphome.%s", service, exc_info=True)
+            return None
+        return service
+    return None
+
+
 async def async_set_working(
     hass: HomeAssistant, satellite_id: str | None, device_id: str | None, working: bool
 ) -> str | None:
     """Tell the satellite that pi works in the background (or is done). Returns the action used."""
-    if not (service := esphome_working_service(hass, satellite_id, device_id)):
-        return None
-    try:
-        await hass.services.async_call("esphome", service, {"working": working}, blocking=True)
-    except Exception:  # noqa: BLE001 - a face that does not update must never break the conversation
-        _LOGGER.warning("Could not call esphome.%s", service, exc_info=True)
-        return None
-    return service
+    return await async_control(hass, satellite_id, device_id, WORKING if working else READY)
 
 
 async def async_dismiss(hass: HomeAssistant, satellite_id: str | None, device_id: str | None) -> str | None:
     """Tell the satellite to end the conversation quietly (no more listening). Returns the action used."""
-    if not (service := esphome_service(hass, satellite_id, device_id, DISMISS_ACTION)):
-        return None
-    try:
-        await hass.services.async_call("esphome", service, {}, blocking=True)
-    except Exception:  # noqa: BLE001
-        _LOGGER.warning("Could not call esphome.%s", service, exc_info=True)
-        return None
-    return service
+    return await async_control(hass, satellite_id, device_id, DISMISS)
 
 
 async def async_end(hass: HomeAssistant, satellite_id: str | None, device_id: str | None) -> str | None:
     """Tell the satellite the conversation ends after the reply (no more listening). Returns the action used."""
-    service = esphome_service(hass, satellite_id, device_id, END_ACTION) or esphome_service(
-        hass, satellite_id, device_id, DISMISS_ACTION
-    )
-    if not service:
-        return None
-    try:
-        await hass.services.async_call("esphome", service, {}, blocking=True)
-    except Exception:  # noqa: BLE001
-        _LOGGER.warning("Could not call esphome.%s", service, exc_info=True)
-        return None
-    return service
+    return await async_control(hass, satellite_id, device_id, END)
 
 
 async def async_listen(hass: HomeAssistant, satellite_id: str | None, device_id: str | None) -> str | None:
     """Tell the satellite to listen again without a reply first. Returns the action used."""
-    if not (service := esphome_service(hass, satellite_id, device_id, LISTEN_ACTION)):
-        return None
-    try:
-        await hass.services.async_call("esphome", service, {}, blocking=True)
-    except Exception:  # noqa: BLE001
-        _LOGGER.warning("Could not call esphome.%s", service, exc_info=True)
-        return None
-    return service
+    return await async_control(hass, satellite_id, device_id, LISTEN)
 
 
 async def async_set_loading(hass: HomeAssistant, loading: bool) -> list[str]:

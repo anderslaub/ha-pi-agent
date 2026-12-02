@@ -77,6 +77,9 @@ services:
       # Long-lived Home Assistant access token, for pi's mcp.json ("Authorization": "Bearer ${HA_TOKEN}"):
       # keeps the token out of prompts and config files
       HA_TOKEN: ${HA_TOKEN:-}
+      # Home Assistant's address (e.g. http://homeassistant.local:8123) for the hamsters' ha_entities/ha_call tools;
+      # empty: they use the HA MCP server entry in mcp.json instead
+      HA_URL: ${HA_URL:-}
       # Extra pi packages installed on first start, space separated
       PI_PACKAGES: ${PI_PACKAGES:-}
       PI_ALLOW_SCRIPTS: ${PI_ALLOW_SCRIPTS:-}

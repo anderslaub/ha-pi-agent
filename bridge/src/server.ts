@@ -8,9 +8,15 @@
  *   POST /v1/prompt                 -> run a prompt in a new conversation in the background (runprompt.ts)
  *   GET  /v1/tasks/<task_id>        -> status of a background task (running / done / failed)
  *   GET  /v1/events?since=<id>      -> long-lived NDJSON stream of background task results
+ *   POST /v1/decide                 -> the decision model: {question, context, text, readings?} -> {p} / {readings}
+ *   GET/POST /v1/tuning             -> the conversation tuning in effect / a new one (tuning.ts)
+ *   GET  /v1/trace?since=<seq>      -> the bridge's trace events (trace.ts)
  *
- * Each Home Assistant conversation (or device, see session_key) maps to a real pi session that is saved to
- * disk like any other pi session, so a conversation can be picked up later with `pi -r`.
+ * Each conversation (the request's thread, `session_key = thread:<id>`) maps to a real pi session that is saved
+ * to disk like any other pi session, so a conversation can be picked up later with `pi -r`.
+ *
+ * Everything that makes the agent answer in a session goes through the session's lane (lane.ts), one after the
+ * other: a user's turn, a turn of its own (a hamster's report, a prompt run), a wake-up, an early answer.
  *
  * Turns have a time budget. When the agent is still busy (tools, research, coding) after the budget,
  * the turn is "detached": Home Assistant gets a short acknowledgement right away, the agent keeps
@@ -32,7 +38,7 @@ import {
   VERSION as PI_VERSION,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, InlineExtension } from "@earendil-works/pi-coding-agent";
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
+import type { Api, ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { BridgeConfig } from "./config.ts";
 import { ensureRouterModel, llamaRouter, routerModelId } from "./llama.ts";
 import { buildAssistantSection, loadAssistantPrompt, withToolsSection } from "./prompt.ts";
@@ -48,10 +54,7 @@ import {
   screenMessage,
   screenPrompt,
   withScreenContext,
-  completeContext,
-  interruptContext,
   interruptionNote,
-  endContext,
 } from "./screen.ts";
 import type { MediaNow, ScreenInput, ScreenPrevious, ScreenStage, ScreenVerdict } from "./screen.ts";
 import { SpeechFilter, toSpeech } from "./speech.ts";
@@ -67,11 +70,10 @@ import {
   userNote,
   writeNote,
 } from "./memory.ts";
-import { describeWakeup, MAX_LATE_MS, WakeupStore } from "./wakeups.ts";
+import { describeWakeup, sessionOf, wakeupSessionKey, WakeupStore } from "./wakeups.ts";
 import { MessageStore, newConversationId, openableId, passedOnNote, personOf, quietSeconds } from "./notices.ts";
 import type { Notice } from "./notices.ts";
 import { promptText, saysNothing, wrapPrompt } from "./runprompt.ts";
-import { PeopleRouter, speechMs } from "./people.ts";
 import type { RunPromptRequest } from "./runprompt.ts";
 import type { Wakeup } from "./wakeups.ts";
 import { TurnTiming, timingLine } from "./timing.ts";
@@ -80,15 +82,54 @@ import { memoryGuard, shouldDetach, waitingNote } from "./guards.ts";
 import type { HamsterTraceEvent } from "./hamstertrace.ts";
 import { Gate, sameRequest } from "./speculation.ts";
 import type { VoicePart } from "./voices.ts";
-import { filterVoices, LABELS_EXPLAINED, speakerKind, unknownSpeakerNote, VoiceAsker, VoiceIndexClient } from "./voices.ts";
+import {
+  filterVoices,
+  LABELS_EXPLAINED,
+  learnReport,
+  requestedIds,
+  sameFirstVoice,
+  speakerKind,
+  strangerInConversation,
+  unknownSpeakerNote,
+  voiceIds,
+  VoiceAsker,
+  VoiceIndexClient,
+} from "./voices.ts";
+import type { LearnOutcome } from "./voices.ts";
 import * as history from "./history.ts";
 import { ConversationFiles } from "./resume.ts";
+import { configDefaults, Tuning } from "./tuning.ts";
+import { TraceLog } from "./trace.ts";
+import { Lane } from "./lane.ts";
+import type { Release } from "./lane.ts";
+import {
+  clearlyAhead,
+  decisionContext,
+  describeReadings,
+  expectsAnswerFallback,
+  parseDecide,
+  readDecision,
+  STOP_CONTROL,
+} from "./decide.ts";
+import type { Control, DecideRequest, DecideResult, Question, Reading, StopReading } from "./decide.ts";
+import {
+  answerSince,
+  countsAsConversation,
+  cutOffNote,
+  dispatchedJob,
+  EMPTY_FALLBACK,
+  EMPTY_RETRY_NOTE,
+  failureOf,
+  heardAll,
+  heardChars,
+  InterruptionNotes,
+  isWorkKey,
+  sessionKeyOf,
+  threadOf,
+  toolsSince,
+} from "./turns.ts";
+import type { CutOff, CutWhy } from "./turns.ts";
 
-/**
- * pi's built-in extensions (llama.cpp provider, mcp, tool-search, ...). The pi CLI loads them into every
- * session, but the SDK does not export them, so load them from pi's own files. Settings that disable a
- * built-in ("-builtin:llama.cpp") still apply. Empty if a pi version moves them.
- */
 /** The session the startup warm-up runs in (the language of the last real turn: see rememberForWarmup) */
 const WARMUP_KEY = "__warmup__";
 const WAKEUP_TOOLS = ["wakeup_set", "wakeup_list", "wakeup_cancel"];
@@ -96,18 +137,24 @@ const VOICE_TOOLS = ["voice_learn", "voice_forget", "voice_list"];
 const HISTORY_TOOLS = ["conversation_search", "conversation_read", "conversation_delete"];
 const LISTEN_TOOLS = ["not_for_me"];
 const MESSAGE_TOOLS = ["send_message"];
+const DECIDE_TOOLS = ["weigh_readings"];
 /**
  * After pi stops an answer, the model server only notices the closed connection a moment later (llama.cpp: about
  * 10 ms). A new request sent before that finds the conversation's slot still busy and goes to another one, which
  * has none of the conversation cached: the whole prompt is read again (15 s for 10k tokens on a local model).
+ * The default of tuning answer.abort_settle_ms.
  */
 export const ABORT_SETTLE_MS = 150;
-/** a conversation with a request this recent is going on (runPrompt's only_if_idle) */
-const ACTIVE_MS = 60_000;
+/** The stop-meaning reading must be at least this probable (and clearly ahead) to act on it */
 /** pi's saved conversations (session files, one folder per working directory) */
 const sessionsDir = () => path.join(getAgentDir(), "sessions");
 const warmupFile = () => path.join(getAgentDir(), "va-bridge-warmup.json");
-
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * pi's built-in extensions (llama.cpp provider, mcp, tool-search, ...). The pi CLI loads them into every
+ * session, but the SDK does not export them, so load them from pi's own files. Settings that disable a
+ * built-in ("-builtin:llama.cpp") still apply. Empty if a pi version moves them.
+ */
 let builtins: Promise<InlineExtension[]> | undefined;
 function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   builtins ??= (async () => {
@@ -123,7 +170,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.10.0";
+export const BRIDGE_VERSION = "0.11.0";
 
 export interface Logger {
   info(msg: string): void;
@@ -180,18 +227,25 @@ class EventLog {
 // -------------------------------------------------------------------------------------------- sessions
 
 interface TurnRequest {
+  /** the session: `thread:<id>` from the voice layer (I4), or `conversation:<id>` / `device:<id>` */
   session_key?: string;
+  /** the voice layer's thread (one conversation as the person experiences it); the key when session_key is unset */
+  thread?: string;
   text?: string;
   language?: string;
   conversation_id?: string;
   device_id?: string | null;
   satellite_id?: string | null;
+  /** the voice device for the trace (satellite_id when unset) */
+  satellite?: string | null;
   instructions?: string;
   budget_s?: number;
   reset_after_s?: number;
   cwd?: string;
   detach_message?: string;
   busy_message?: string;
+  /** said when the answer stays empty (answer.empty_retries) */
+  empty_message?: string;
   /** Home Assistant's time zone, e.g. "Europe/Copenhagen" */
   time_zone?: string;
   /** judge first whether the text was meant for the assistant at all (see screen.ts) */
@@ -202,6 +256,15 @@ interface TurnRequest {
   media?: MediaNow[];
   /** the Home Assistant user who sent it (typed or said in the Home Assistant app or a page); none from voice devices */
   user?: { name?: string } | null;
+  /** the speaker went on right after the end of the turn (I6): this continues the request before */
+  continuation?: boolean;
+  /** the turn service attributes the words to the conversation's speaker (an unknown label is them, not a stranger) */
+  same_speaker?: boolean;
+  /** said while the assistant was talking (its voice was ducked): what it meant is decided (stop_meaning, I7) */
+  while_speaking?: boolean;
+  /** trace ids from the voice device */
+  box_session?: string;
+  turn?: number;
 }
 
 interface Run {
@@ -214,7 +277,7 @@ interface Run {
   lastAssistant: string;
   spokeSomething: boolean;
   timing: TurnTiming;
-  /** stopped for running longer than taskTimeoutMinutes */
+  /** stopped for running longer than answer.task_timeout_min */
   timedOut?: boolean;
   meta: { conversation_id?: string; device_id?: string | null; satellite_id?: string | null };
   /** an early answer (POST /v1/prepare): what it says waits here until a request adopts it */
@@ -232,13 +295,29 @@ interface Run {
   abandoned?: boolean;
   /** tools working right now (a turn goes on in the background only while one does: guards.ts shouldDetach) */
   toolsRunning?: number;
+  /** what was sent to be spoken, and when the first of it went out */
+  sent: string;
+  firstTextAt?: number;
+  /** the session's messages before it started: its answer is in the ones after (turns.ts answerSince) */
+  startIndex: number;
+  /** a turn the assistant takes by itself, or a follow-up answered later: nothing streams to a request */
+  own?: boolean;
+  /** why it was cut off, and when */
+  aborted?: CutWhy;
+  cutAt?: number;
 }
 
-/** How sure Jev must be that the person wants the conversation to end (endCheck) */
-export const END_THRESHOLD = 0.8;
-
-/** The voice label a transcript starts with ("[Anders] ..." -> "Anders"), "" for none */
-const firstLabel = (text: string) => /^\s*\[([^\]]{1,60})\]/.exec(text)?.[1].trim().toLowerCase() ?? "";
+/** A user's turn, kept for a continuation (I6) */
+interface LastTurn {
+  run: Run;
+  /** what was heard (voice-filtered, labelled) */
+  heard: string;
+  /** the session's leaf before the turn's user message, and after its answer */
+  leafBefore: string | null;
+  leafAfter?: string | null;
+  running: boolean;
+  finishedAt?: number;
+}
 
 /** An answer started early (speculation.ts) */
 interface Early {
@@ -255,17 +334,22 @@ interface Early {
   done: Promise<string | undefined>;
   at: number;
   timer?: NodeJS.Timeout;
+  /** it holds the session's lane: handed to the request that adopts it, else given back */
+  release: Release;
 }
 
 interface Entry {
   key: string;
   session: AgentSession;
   lastUsed: number;
-  /** own turns (ownTurn) go one after the other: the last one's end */
-  ownTurns?: Promise<void>;
+  /** everything that answers in this session goes through here, one after the other (lane.ts) */
+  lane: Lane;
   run?: Run;
-  /** answered messages since the last summary for the short-term memory */
-  turns: number;
+  /** user turns answered since the last summary (the memory note: turns.ts countsAsConversation) */
+  userTurns: number;
+  /** the messages up to here are in the memory note already */
+  summarizedUpTo: number;
+  summarizedBefore?: boolean;
   /** requests it has had (the first one opens the conversation) */
   requests?: number;
   /** the context block (time, short-term memory) went in front of the first message */
@@ -276,9 +360,10 @@ interface Entry {
   /** the request that created it (language, instructions), for wake-ups set in it and the first message */
   language?: string;
   instructions?: string;
+  /** the voice device of the latest request: notices and wake-ups go there (#18) */
   satellite_id?: string | null;
   device_id?: string | null;
-  /** the voice that spoke the request being answered (from Home Assistant's transcript): only it can be named */
+  /** the voice that spoke the request being answered (from Home Assistant's transcript) */
   speaking?: VoicePart;
   /** who the conversation is with: the Home Assistant user, else the voice known by name (notices.ts personOf) */
   person?: string;
@@ -286,8 +371,47 @@ interface Entry {
   lastRequest?: number;
   /** the conversation id that opens this session again (openableId, or a new one for sessions of their own) */
   openId?: string;
+  /** the thread (I4) and Home Assistant's latest conversation id */
+  thread?: string;
+  conversationId?: string;
+  /** unknown voice ids heard in this conversation (voice_learn may name them) */
+  voiceIds: Set<string>;
+  /** unknown voice ids that spoke as the conversation's speaker (no stranger note for them) */
+  speakers: Set<string>;
+  /** the answer before was cut off: a note for the next prompt */
+  cutOff?: CutOff;
+  lastTurn?: LastTurn;
+  /** the last answer spoken in it, and when it began (was a request said while it talked?) */
+  lastAnswer?: { text: string; firstTextAt?: number };
 }
 
+/** The bridge's record of one turn (trace.ts agent.turn) */
+interface TurnTrace {
+  session: string;
+  session_id?: string;
+  new_session?: boolean;
+  thread?: string;
+  conversation_id?: string;
+  satellite?: string;
+  box_session?: string;
+  turn?: number;
+  heard?: string;
+  answer?: string;
+  notes: string[];
+  screen?: { stage: string; p?: number; verdict: string };
+  end_p?: number;
+  decision_queries: { question: string; p?: number; readings?: Reading[] }[];
+  detached?: boolean;
+  queued?: boolean;
+  empty_retry?: number;
+  empty?: boolean;
+  aborted?: { why: string; heard_chars?: number };
+  control?: Control;
+  continuation?: boolean;
+  stop_meaning?: string;
+  outcome?: string;
+  task_id?: string;
+}
 /** A finished job as the pi-hamsters package hands it over (its documented API) */
 interface HamsterJob {
   id: string;
@@ -297,9 +421,13 @@ interface HamsterJob {
   result?: string;
   error?: string;
   origin?: { sessionId?: string; sessionFile?: string };
+  created?: number;
+  started?: number;
+  finished?: number;
+  model?: string;
+  reported?: boolean;
 }
 
-/** pi's own SYSTEM.md that replaces its base prompt, if any (project before global, like pi) */
 function toolSummary(name: string, args: Record<string, unknown> | undefined): string {
   const a = args ?? {};
   const pick = (a.command ?? a.path ?? a.file_path ?? a.query ?? a.url ?? a.pattern) as string | undefined;
@@ -338,7 +466,8 @@ function wroteListenTool(text: string): boolean {
 export interface TaskStatus {
   task_id: string;
   session_key: string;
-  state: "running" | "done" | "failed";
+  /** "queued": a request waiting for its busy conversation (shown as running) */
+  state: "queued" | "running" | "done" | "failed";
   started: number;
   seconds: number;
   /** the tool pi is running right now, or ran last */
@@ -350,6 +479,10 @@ export interface TaskStatus {
 
 export class Bridge {
   readonly events = new EventLog();
+  /** the conversation tuning in effect (POST /v1/tuning) */
+  readonly tuning: Tuning;
+  /** the bridge's trace events (GET /v1/trace) */
+  readonly trace: TraceLog;
   private tasks = new Map<string, TaskStatus>();
   /** startup warm-up: running now / has finished at least once */
   private warming = false;
@@ -369,14 +502,12 @@ export class Bridge {
   private hamstersHooked = false;
   /** pi session id -> the key of its conversation (whose hamster it is) */
   private sessionKeys = new Map<string, string>();
-  /** one conversation per person across voice devices */
-  private people = new PeopleRouter();
-  /** conversations with a turn being answered now (see running) */
-  private answering = new Set<string>();
+  /** jobs whose report is being handed to their conversation right now (still "on its way" there) */
+  private reporting = new Set<string>();
   /** an answer started early on a turn detection service's word (POST /v1/prepare) */
   private early?: Early;
-  /** the last interruption (from a turn detection service), for the next request within a minute */
-  private interruption?: { who?: string; text: string; heard_part?: string; at: number };
+  /** interruptions (from a turn detection service), one per session, for its next request */
+  private interruptions = new InterruptionNotes();
   /** the speaker recognition service (voice tools), when PI_BRIDGE_SPEAKER_ID_URL is set */
   private voices?: VoiceIndexClient;
   /** which saved session continues which conversation (resume.ts) */
@@ -389,6 +520,8 @@ export class Bridge {
   private lastMedia?: { at: number; media?: MediaNow[] };
   /** summaries are written one after the other: each one builds on the note the last one wrote */
   private summaries: Promise<void> = Promise.resolve();
+  /** for tests: answers the decision model's questions instead of a classifier (undefined: none) */
+  classifyHook?: (ctx: ClassifierContext) => Promise<Record<string, ClassifierAnswer> | undefined>;
   /** "extension" when running inside pi, "headless" for the stand-alone service */
   mode: string;
 
@@ -396,6 +529,12 @@ export class Bridge {
     this.cfg = cfg;
     this.log = log;
     this.mode = mode;
+    this.tuning = new Tuning(path.join(getAgentDir(), "va-bridge-tuning.json"), configDefaults(cfg));
+    this.trace = new TraceLog(path.join(getAgentDir(), "va-bridge-trace"), () => ({
+      hash: this.tuning.hash,
+      text: this.tuning.flag("trace.text"),
+      keepDays: this.tuning.num("trace.keep_d"),
+    }));
     this.reaper = setInterval(() => void this.reap(), 15_000);
     this.reaper.unref();
     try {
@@ -409,11 +548,11 @@ export class Bridge {
     this.messages = new MessageStore(path.join(getAgentDir(), "va-bridge-messages.json"));
     if (cfg.speakerIdUrl) {
       this.voices = new VoiceIndexClient(cfg.speakerIdUrl, cfg.speakerIdToken);
-      this.asker = new VoiceAsker(this.voices, cfg.voiceAskAgainDays * 86_400_000);
+      this.asker = new VoiceAsker(this.voices, () => this.tuning.num("voice.ask_again_d") * 86_400_000);
     }
     this.ticker = setInterval(() => void this.tickWakeups(), 15_000);
     this.ticker.unref();
-    // saved conversations older than PI_BRIDGE_CONVERSATION_KEEP_DAYS go: now, and every hour
+    // saved conversations older than memory.conversations_keep_d go: now, and every hour
     setTimeout(() => void this.expireConversations(), 10_000).unref();
     this.expirer = setInterval(() => void this.expireConversations(), 3600_000);
     this.expirer.unref();
@@ -433,6 +572,25 @@ export class Bridge {
     return this.entries.size;
   }
 
+  /** A new conversation tuning (POST /v1/tuning): in effect at once, and handed on to the hamsters */
+  applyTuning(body: unknown): { ok: true; hash: string } {
+    const p = this.tuning.apply(body);
+    this.tuneHamsters();
+    this.log.info(`tuning ${p.hash} in effect`);
+    return { ok: true, hash: p.hash };
+  }
+
+  /** The hamsters runner takes its own keys (jobs.*) from the same tuning */
+  private tuneHamsters(): void {
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("pi-hamsters")];
+    if (typeof api?.tune !== "function") return;
+    try {
+      api.tune(this.tuning.current.tuning);
+    } catch (err) {
+      this.log.error(`the hamsters did not take the tuning: ${(err as Error).message}`);
+    }
+  }
+
   /** Stop all sessions (their files stay on disk) */
   async close(): Promise<void> {
     clearInterval(this.reaper);
@@ -441,45 +599,81 @@ export class Bridge {
     for (const [key, p] of this.entries) {
       const e = await p.catch(() => undefined);
       if (e) {
-        if (e.run) await e.session.abort().catch(() => {});
+        if (e.run || e.lane.busy) await e.session.abort().catch(() => {});
         this.dispose(key, e);
       }
     }
     this.entries.clear();
   }
 
+  // ------------------------------------------------------------------------------------------ decision model
+
   /**
-   * Turn detection (for any turn detection service): has the speaker finished? The probability from the noise filter's classifier
-   * (Jev when a TypeSafe key is set); undefined without a classifier.
+   * The decision model (decide.ts): a question about what someone meant, answered with a probability or a
+   * probability per reading. Undefined without a classifier (no TypeSafe key, no PI_BRIDGE_SCREEN_MODEL).
    */
+  async decide(req: DecideRequest): Promise<DecideResult | undefined> {
+    const plan = decisionContext(req);
+    const answers = await this.classify(plan.ctx);
+    if (!answers) return undefined;
+    return readDecision(req, plan, answers);
+  }
+
+  /** Turn detection (for any turn detection service): has the speaker finished? */
   async turnCheck(text: string, silenceMs: number): Promise<number | undefined> {
-    const p = await this.askClassifier(completeContext(text, silenceMs), "complete");
+    const r = await this.decide({ question: "turn_end", text, silence_ms: silenceMs });
+    const p = r && "p" in r ? r.p : undefined;
     if (p !== undefined) this.log.info(`turn check: ${p.toFixed(2)} complete: "${text.slice(0, 80)}"`);
     return p;
   }
 
   /** Turn detection (full duplex): was what someone said while the assistant talked meant as an interruption? */
   async interruptCheck(text: string, assistantSaid: string): Promise<number | undefined> {
-    const p = await this.askClassifier(interruptContext(text, assistantSaid), "interrupt");
+    const r = await this.decide({ question: "interruption", text, context: assistantSaid });
+    const p = r && "p" in r ? r.p : undefined;
     if (p !== undefined) this.log.info(`interrupt check: ${p.toFixed(2)}: "${text.slice(0, 80)}"`);
     return p;
   }
 
   /** A voice conversation: does the person want it to end (they stop the device listening after the reply)? */
   async endCheck(text: string, assistantSaid: string): Promise<number | undefined> {
-    const p = await this.askClassifier(endContext(text, assistantSaid), "end");
+    const r = await this.decide({ question: "end", text, context: assistantSaid });
+    const p = r && "p" in r ? r.p : undefined;
     if (p !== undefined) this.log.info(`end check: ${p.toFixed(2)}: "${text.slice(0, 80)}"`);
     return p;
   }
 
-  /** An interruption happened (a turn detection service tells): the next request gets a note about it */
-  noteInterruption(n: { who?: string; text: string; heard_part?: string }): void {
-    this.interruption = { ...n, at: Date.now() };
-    this.log.info(`interrupted by ${n.who ?? "someone"}: "${n.text.slice(0, 80)}"`);
+  /** One yes/no question, its p noted in the turn's trace; undefined without a decision model or on failure */
+  private async decideP(question: Question, text: string, context: string, tr?: TurnTrace): Promise<number | undefined> {
+    try {
+      const r = await this.decide({ question, text, context });
+      if (r && "p" in r) {
+        tr?.decision_queries.push({ question, p: r.p });
+        return r.p;
+      }
+    } catch (err) {
+      this.log.error(`decision ${question} failed: ${(err as Error).message}`);
+    }
+    return undefined;
   }
 
-  /** One bool question to the noise filter's classifier (Jev with a TypeSafe key); undefined without one */
-  private async askClassifier(context: ReturnType<typeof completeContext>, question: string): Promise<number | undefined> {
+  /** Readings weighed, noted in the turn's trace; undefined without a decision model or on failure */
+  private async decideReadings(question: string, text: string, context: string, readings?: string[], tr?: TurnTrace): Promise<Reading[] | undefined> {
+    try {
+      const r = await this.decide({ question, text, context, readings });
+      if (r && "readings" in r) {
+        tr?.decision_queries.push({ question, readings: r.readings });
+        return r.readings;
+      }
+    } catch (err) {
+      this.log.error(`decision ${question} failed: ${(err as Error).message}`);
+    }
+    return undefined;
+  }
+
+  /** The classifier's answers (Jev with a TypeSafe key, or PI_BRIDGE_SCREEN_MODEL); undefined without one */
+  private async classify(ctx: ClassifierContext, timeoutMs = 3000): Promise<Record<string, ClassifierAnswer> | undefined> {
+    if (this.classifyHook) return this.classifyHook(ctx);
     const modelRuntime = await this.runtime();
     const spec = this.cfg.screenModel?.trim();
     const classifier =
@@ -489,11 +683,55 @@ export class Bridge {
           ? modelRuntime.getModelOfType("classifier", "typesafe", "jev-latest")
           : undefined;
     if (!classifier) return undefined;
-    const r = await modelRuntime.classify(classifier, context, { signal: AbortSignal.timeout(3000) });
+    const r = await modelRuntime.classify(classifier, ctx, { signal: AbortSignal.timeout(timeoutMs) });
     if (r.stopReason !== "stop") throw new Error(r.errorMessage || r.stopReason);
-    const answer = r.answers[question];
-    if (answer?.type !== "bool") throw new Error("the classifier gave no answer");
-    return answer.probability;
+    return r.answers;
+  }
+
+  // ------------------------------------------------------------------------------------------ interruptions
+
+  /**
+   * An interruption happened (a turn detection service tells): the next request in that conversation gets a note
+   * about it. The conversation: the one it names (session_key, thread), else the one on its voice device or with
+   * its conversation id, else the one that answered last. Returns the session key, undefined when none fits.
+   */
+  async noteInterruption(n: {
+    who?: string;
+    text: string;
+    heard_part?: string;
+    session_key?: string;
+    thread?: string;
+    conversation_id?: string;
+    satellite_id?: string;
+  }): Promise<string | undefined> {
+    const key = await this.interruptedKey(n);
+    if (!key) {
+      this.log.info(`interruption by ${n.who ?? "someone"} not noted: no conversation fits`);
+      return undefined;
+    }
+    this.interruptions.set(key, { who: n.who, text: n.text, heard_part: n.heard_part, at: Date.now() });
+    this.log.info(`${key}: interrupted by ${n.who ?? "someone"}: "${n.text.slice(0, 80)}"`);
+    return key;
+  }
+
+  private async interruptedKey(n: { session_key?: string; thread?: string; conversation_id?: string; satellite_id?: string }): Promise<string | undefined> {
+    if (n.session_key?.trim()) return n.session_key.trim();
+    if (n.thread?.trim()) return `thread:${n.thread.trim()}`;
+    let best: Entry | undefined;
+    for (const [key, p] of this.entries) {
+      if (isWorkKey(key)) continue;
+      const e = await p.catch(() => undefined);
+      if (!e) continue;
+      const fits = n.satellite_id || n.conversation_id
+        ? (!!n.satellite_id && e.satellite_id === n.satellite_id) ||
+          (!!n.conversation_id && (e.conversationId === n.conversation_id || key === `conversation:${n.conversation_id}`))
+        : true;
+      if (!fits) continue;
+      // the one answering now, else the one used last
+      const score = (x: Entry) => (x.run && !x.run.own ? Number.MAX_SAFE_INTEGER : x.lastUsed);
+      if (!best || score(e) > score(best)) best = e;
+    }
+    return best?.key;
   }
 
   async health(): Promise<Record<string, unknown>> {
@@ -509,6 +747,8 @@ export class Bridge {
       assistant_prompt: loadAssistantPrompt(this.cfg.cwd, getAgentDir()).path ?? "built-in",
       sessions: this.entries.size,
       last_event_id: this.events.lastId,
+      tuning: this.tuning.hash,
+      trace_seq: this.trace.lastSeq,
     };
   }
 
@@ -596,7 +836,6 @@ export class Bridge {
           : "pi has no usable models: check the provider login / API key (and LLAMA_BASE_URL)."),
     );
   }
-
   private async create(key: string, req: TurnRequest): Promise<Entry> {
     const cwd = req.cwd ? path.resolve(req.cwd.replace(/^~(?=$|\/)/, os.homedir())) : this.cfg.cwd;
     const agentDir = getAgentDir();
@@ -634,6 +873,7 @@ export class Bridge {
             ? [{ name: "va-bridge-history", hidden: true, factory: (pi: any) => this.registerHistoryTools(pi, holder) }]
             : []),
           { name: "va-bridge-listen", hidden: true, factory: (pi: any) => this.registerListenTools(pi, holder) },
+          { name: "va-bridge-decide", hidden: true, factory: (pi: any) => this.registerDecideTools(pi, holder) },
           ...(this.cfg.messages
             ? [{ name: "va-bridge-messages", hidden: true, factory: (pi: any) => this.registerMessageTools(pi, holder) }]
             : []),
@@ -676,7 +916,7 @@ export class Bridge {
         if (other === key) continue;
         const e = await p.catch(() => undefined);
         if (e?.session.sessionFile === resumeFile) {
-          if (e.run) throw new Error("this conversation is busy under another id");
+          if (e.lane.busy) throw new Error("this conversation is busy under another id");
           this.dispose(other, e);
         }
       }
@@ -708,6 +948,7 @@ export class Bridge {
               ...(this.voices ? VOICE_TOOLS : []),
               ...(this.cfg.history ? HISTORY_TOOLS : []),
               ...LISTEN_TOOLS,
+              ...DECIDE_TOOLS,
               ...(this.cfg.messages ? MESSAGE_TOOLS : []),
             ],
           }
@@ -724,7 +965,14 @@ export class Bridge {
       key,
       session,
       lastUsed: Date.now(),
-      turns: 0,
+      lane: new Lane(),
+      userTurns: 0,
+      // a continued conversation: what it had is in the memory note already
+      summarizedUpTo: resumed ? session.messages.length : 0,
+      summarizedBefore: resumed,
+      voiceIds: new Set(),
+      speakers: new Set(),
+      thread: threadOf(key),
       // a continued conversation already had the context block in its first message
       contextSent: resumed,
       language: req.language,
@@ -746,19 +994,23 @@ export class Bridge {
     const existing = this.entries.get(key);
     if (existing) {
       const e = await existing.catch(() => undefined);
-      const stale = e && !e.run && req.reset_after_s && Date.now() - e.lastUsed > req.reset_after_s * 1000;
+      const stale = e && !e.lane.busy && req.reset_after_s && Date.now() - e.lastUsed > req.reset_after_s * 1000;
       if (e && !stale) return e;
       if (e) this.dispose(key, e);
       else this.entries.delete(key);
     }
     const p = this.create(key, req);
     this.entries.set(key, p);
-    p.then(() => this.hookHamsters()).catch(() => this.entries.delete(key));
+    p.then((e) => {
+      if (this.entries.get(key) === p) this.settled.set(key, e);
+      this.hookHamsters();
+    }).catch(() => this.entries.delete(key));
     return p;
   }
 
   private dispose(key: string, e: Entry): void {
     this.entries.delete(key);
+    if (this.settled.get(key) === e) this.settled.delete(key);
     // its extensions hear session_shutdown first: MCP closes its connections
     const runner = (e.session as { extensionRunner?: any }).extensionRunner;
     const shutdown: Promise<unknown> = runner?.hasHandlers?.("session_shutdown")
@@ -777,24 +1029,27 @@ export class Bridge {
   }
 
   private async reap(): Promise<void> {
-    const limit = this.cfg.idleMinutes * 60_000;
-    const quiet = Math.max(0.25, this.cfg.summaryAfterMinutes) * 60_000;
+    const limit = this.tuning.num("memory.session_idle_min") * 60_000;
+    const quiet = Math.max(0.25, this.tuning.num("memory.summary_after_min")) * 60_000;
     for (const [key, p] of this.entries) {
       const e = await p.catch(() => undefined);
-      if (!e || e.run) continue;
-      // A conversation that has gone quiet goes into the short-term memory
-      if (this.cfg.memory && e.turns > 0 && Date.now() - e.lastUsed > quiet) this.summarize(e);
+      // never in the middle of anything (a user's turn, an own turn, a wake-up): #19
+      if (!e || e.lane.busy || e.run) continue;
+      // a conversation that has gone quiet without an end goes into the short-term memory
+      if (Date.now() - e.lastUsed > quiet) this.conversationEnded(e, "quiet");
       if (Date.now() - e.lastUsed > limit) this.dispose(key, e);
     }
   }
 
   /** The text pi gets: the context block in front of a session's first message, the time in front of later ones */
-  private decorate(entry: Entry, text: string): string {
+  private decorate(entry: Entry, text: string, notes?: string[]): string {
     const now = new Date();
     if (entry.contextSent || (!this.cfg.memory && !this.cfg.wakeups && !entry.language && !entry.instructions)) {
+      if (this.cfg.memory) notes?.push("time");
       return this.cfg.memory ? `${timePrefix(now, this.tz)} ${text}` : text;
     }
     entry.contextSent = true;
+    notes?.push("context");
     const block = contextBlock({
       now,
       tz: this.tz,
@@ -802,35 +1057,51 @@ export class Bridge {
       wakeups: this.cfg.wakeups ? this.wakeups.list().map((w) => describeWakeup(w, this.tz)) : undefined,
       language: entry.language,
       instructions: entry.instructions,
+      recentMs: this.tuning.num("memory.recent_talk_min") * 60_000,
     });
     return `${block}
 
 ${text}`;
   }
 
-  /** Rewrite the short-term memory note with this conversation (queued: one summary at a time) */
+  /**
+   * A conversation is over (the person ended it, it was dismissed, or it went quiet): what is new in it goes into
+   * the short-term memory. Only conversations someone talked in count (not a job's or an automation's session).
+   */
+  private conversationEnded(entry: Entry, why: string): void {
+    if (!this.cfg.memory || !countsAsConversation(entry.key, entry.userTurns)) return;
+    this.log.info(`${entry.key}: conversation over (${why}): into the short-term memory`);
+    this.summarize(entry);
+  }
+
+  /** Rewrite the short-term memory note with what is new in this conversation (queued: one summary at a time) */
   private summarize(entry: Entry): void {
-    const turns = entry.turns;
-    entry.turns = 0;
-    const messages = [...entry.session.messages];
+    const all = entry.session.messages;
+    const messages = all.slice(entry.summarizedUpTo);
+    const continued = !!entry.summarizedBefore;
+    const turns = entry.userTurns;
+    entry.summarizedUpTo = all.length;
+    entry.summarizedBefore = true;
+    entry.userTurns = 0;
     const model = entry.session.model;
-    if (!model) return;
+    if (!model || !messages.length) return;
     const started = new Date(entry.started ?? entry.lastUsed);
     const device = entry.device ?? undefined;
     this.summaries = this.summaries.then(async () => {
       // not while someone waits for an answer: it would take the model (and its cache) from them
-      for (let i = 0; i < 360 && (await this.modelBusy()); i++) await new Promise((r) => setTimeout(r, 500));
+      for (let i = 0; i < 360 && (await this.modelBusy()); i++) await sleep(500);
       const t0 = Date.now();
       try {
         const now = new Date();
         const input = {
           now,
           tz: this.tz,
-          keepDays: this.cfg.memoryKeepDays,
+          keepDays: this.tuning.num("memory.note_keep_d"),
           old: readNote(this.cfg.memoryFile),
           device,
           started,
           transcript: transcript(messages, toolSummary),
+          continued,
         };
         const modelRuntime = await this.runtime();
         const msg = await modelRuntime.completeSimple(
@@ -842,7 +1113,7 @@ ${text}`;
         const body = cleanNote(msg.content.map((c) => (c.type === "text" ? c.text : "")).join(""));
         if (!body) throw new Error("the summary did not have the expected form");
         writeNote(this.cfg.memoryFile, { at: now, body }, this.tz);
-        this.log.info(`${entry.key}: short-term memory updated (${turns} messages, ${Date.now() - t0} ms)`);
+        this.log.info(`${entry.key}: short-term memory updated (${turns} turns, ${messages.length} new messages, ${Date.now() - t0} ms)`);
       } catch (err) {
         this.log.error(`${entry.key}: short-term memory not updated: ${(err as Error).message}`);
       }
@@ -887,7 +1158,8 @@ ${text}`;
           satellite_id: e?.run?.meta.satellite_id ?? e?.satellite_id,
           device_id: e?.run?.meta.device_id ?? e?.device_id,
           language: e?.language,
-          conversation_key: e?.key.startsWith("conversation:") ? e.key : undefined,
+          // the session it was set in, whatever its key (#18)
+          session_key: wakeupSessionKey(e?.key),
           person: e?.person,
         });
         this.log.info(`wake-up set for ${describeWakeup(w, tz)}`);
@@ -919,13 +1191,45 @@ ${text}`;
     });
   }
 
-  // ------------------------------------------------------------------------------------------ not for me
+  // ------------------------------------------------------------------------------------------ weigh readings
 
-  /**
-   * not_for_me: what pi heard was not said to it (the TV, people talking to each other). It makes a short remark
-   * or none, and the voice device listens a few seconds more: someone it knows gets through, anything else ends
-   * the conversation quietly (the same as noise screening after a wake word, screen.ts).
-   */
+  /** weigh_readings: the assistant asks the decision model how probable each reading of what was said is */
+  private registerDecideTools(pi: any, holder: { entry?: Entry }): void {
+    const text = (t: string) => ({ content: [{ type: "text", text: t }], details: {} });
+    pi.registerTool({
+      name: "weigh_readings",
+      label: "Weigh readings",
+      description:
+        "When what someone said can mean more than one thing (\"stop\": the music, your talking, or the " +
+        "conversation; \"turn it off\": which device?), ask how probable each reading is before you act or ask. " +
+        "Give their words and two to five readings in plain words. Go with a reading that is clearly ahead; ask " +
+        "them which they meant only when none is.",
+      promptSnippet: "Weigh the possible readings of what someone said (ask only when none is clearly ahead)",
+      parameters: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "What they said" },
+          readings: { type: "array", items: { type: "string" }, description: "The possible readings, in plain words" },
+        },
+        required: ["text", "readings"],
+      },
+      execute: async (_id: string, p: { text: string; readings: string[] }) => {
+        const readings = (Array.isArray(p.readings) ? p.readings : []).map((r) => String(r).trim()).filter(Boolean);
+        if (!String(p.text ?? "").trim() || readings.length < 2) return text("Give their words and at least two readings.");
+        const e = holder.entry;
+        const context = e ? this.lastAnswerText(e) : "";
+        const r = await this.decideReadings("readings", String(p.text), context, readings.slice(0, 5));
+        return text(r ? describeReadings(r) : "The decision model is not available: decide yourself, and ask if you are unsure.");
+      },
+    });
+  }
+
+  /** The assistant's last answer in a session (the decision model's context) */
+  private lastAnswerText(entry: Entry): string {
+    const before = [...entry.session.messages].reverse().find((m: any) => m.role === "assistant" && assistantText(m));
+    return before ? assistantText(before as never) : "";
+  }
+
   // ------------------------------------------------------------------------------------------ own turns
 
   /** "[Waiting for: ...]" for this conversation (guards.ts), "" when nothing is on its way */
@@ -937,24 +1241,106 @@ ${text}`;
     } catch {
       jobs = [];
     }
-    return waitingNote(jobs, [...this.tasks.values()], entry.key, entry.session.sessionId, Date.now());
+    return waitingNote(
+      jobs,
+      [...this.tasks.values()],
+      { key: entry.key, sessionId: entry.session.sessionId, sessionFile: entry.session.sessionFile, reporting: this.reporting },
+      Date.now(),
+    );
   }
 
   /** The text with what the assistant waits for in front of it */
-  private withWaiting(entry: Entry, text: string): string {
+  private withWaiting(entry: Entry, text: string, notes?: string[]): string {
     const w = this.waiting(entry);
+    if (w) notes?.push("waiting");
     return w ? `${w} ${text}` : text;
   }
 
+  /** The text with the note about the answer before that was cut off (#7), once */
+  private withCutOff(entry: Entry, text: string, notes?: string[]): string {
+    const c = entry.cutOff;
+    entry.cutOff = undefined;
+    if (!c || heardAll(c)) return text;
+    notes?.push("cut-off");
+    return `${cutOffNote(c)} ${text}`;
+  }
+
+  /** prompt() and wait until pi is done; the error it ended with, if any */
+  private async promptIn(entry: Entry, text: string): Promise<string | undefined> {
+    try {
+      await entry.session.prompt(text, { expandPromptTemplates: false });
+      await entry.session.waitForIdle();
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return failureOf(entry.session.messages);
+  }
+
+  private newRun(o: Partial<Run> & { startIndex: number }): Run {
+    return {
+      taskId: randomUUID(),
+      filter: new SpeechFilter(),
+      detached: false,
+      lastTextAt: 0,
+      lastAssistant: "",
+      spokeSomething: false,
+      timing: new TurnTiming(),
+      meta: {},
+      sent: "",
+      ...o,
+    };
+  }
+
   /**
-   * A turn the assistant takes by itself (a hamster finished, a prompt run from outside): in that session, once it is free,
-   * with the language of the last request. What it said, made fit to be spoken.
+   * Answer in a session by itself (an own turn, a wake-up, a follow-up answered later): through the session's lane
+   * (waiting at most `waitMs`, then it throws), with the prompt made when its turn comes. The answer is taken from
+   * its own messages; an empty one is asked for again (answer.empty_retries).
+   */
+  private async runOwn(
+    entry: Entry,
+    what: string,
+    makePrompt: () => string | Promise<string>,
+    opts: { waitMs?: number; taskId?: string; limitMs?: number; onStart?: () => void } = {},
+  ): Promise<{ answer: string; tools: string[]; error?: string; run: Run }> {
+    const release = await entry.lane.acquire(what, opts.waitMs);
+    if (!release) throw new Error(`the conversation stayed busy for ${Math.round((opts.waitMs ?? 0) / 1000)} s`);
+    const run = this.newRun({ own: true, detached: true, startIndex: entry.session.messages.length, ...(opts.taskId ? { taskId: opts.taskId } : {}) });
+    entry.run = run;
+    const limit = opts.limitMs
+      ? setTimeout(() => {
+          run.timedOut = true;
+          void entry.session.abort();
+        }, opts.limitMs)
+      : undefined;
+    try {
+      opts.onStart?.();
+      entry.started ??= Date.now();
+      let error = await this.promptIn(entry, await makePrompt());
+      let answer = answerSince(entry.session.messages, run.startIndex);
+      for (let i = 0; !error && !answer.trim() && i < this.tuning.num("answer.empty_retries"); i++) {
+        this.log.info(`${entry.key}: empty answer (${what}), asking again`);
+        error = await this.promptIn(entry, this.decorate(entry, EMPTY_RETRY_NOTE));
+        answer = answerSince(entry.session.messages, run.startIndex);
+      }
+      if (run.timedOut) error = `it was still not done after ${this.tuning.num("answer.task_timeout_min")} minutes, so I stopped it`;
+      entry.lastUsed = Date.now();
+      return { answer, tools: toolsSince(entry.session.messages, run.startIndex), error, run };
+    } finally {
+      if (limit) clearTimeout(limit);
+      entry.run = undefined;
+      release();
+    }
+  }
+
+  /**
+   * A turn the assistant takes by itself (a hamster finished, a prompt run from outside): in that session, when its
+   * turn comes (jobs.report_wait_s at most), with the language of the last request. What it said, fit to be spoken.
    */
   private async ownTurn(
     key: string,
     prompt: string,
     opts: { language?: string } = {},
-  ): Promise<{ entry: Entry; speech: string; display: string }> {
+  ): Promise<{ entry: Entry; speech: string; display: string; tools: string[] }> {
     let last: Pick<TurnRequest, "language"> = {};
     try {
       last = JSON.parse(fs.readFileSync(warmupFile(), "utf8"));
@@ -962,31 +1348,12 @@ ${text}`;
       // no turn yet since the first start
     }
     const entry = await this.entry(key, { language: opts.language ?? last.language });
-    // one own turn at a time in a conversation (two hamsters back at once: one after the other)
-    const before = entry.ownTurns ?? Promise.resolve();
-    let release!: () => void;
-    entry.ownTurns = new Promise<void>((r) => (release = r));
-    try {
-      await before;
-      // someone is talking in it, or it is still answering (a prompt run, a queued request): after that
-      for (let i = 0; (entry.run || entry.session.isStreaming) && i < 1200; i++) await new Promise((r) => setTimeout(r, 500));
-      entry.started ??= Date.now();
-      await entry.session.prompt(this.decorate(entry, this.withWaiting(entry, prompt)), {
-        expandPromptTemplates: false,
-        ...(entry.session.isStreaming ? { streamingBehavior: "followUp" as const } : {}),
-      });
-      await entry.session.waitForIdle();
-    } finally {
-      release();
-    }
-    entry.lastUsed = Date.now();
-    entry.turns++;
-    const lastMsg = entry.session.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string };
-    if (lastMsg?.role === "assistant" && (lastMsg.stopReason === "error" || lastMsg.stopReason === "aborted")) {
-      throw new Error(lastMsg.errorMessage || lastMsg.stopReason);
-    }
-    const display = assistantText(lastMsg as never).trim();
-    return { entry, speech: toSpeech(display), display };
+    const r = await this.runOwn(entry, "own", () => this.decorate(entry, this.withWaiting(entry, this.withCutOff(entry, prompt))), {
+      waitMs: this.tuning.num("jobs.report_wait_s") * 1000,
+    });
+    if (r.error) throw new Error(r.error);
+    const display = r.answer.trim();
+    return { entry, speech: toSpeech(display), display, tools: r.tools };
   }
 
   /** The hamsters (the pi-hamsters package, when loaded): a finished job wakes the assistant where it was sent */
@@ -995,29 +1362,40 @@ ${text}`;
     const api = (globalThis as Record<symbol, any>)[Symbol.for("pi-hamsters")];
     if (typeof api?.onFinished !== "function") return;
     this.hamstersHooked = true;
+    this.tuneHamsters();
     if (typeof api.onEvent === "function") {
       api.onEvent((ev: HamsterTraceEvent) => {
         const origin = typeof ev.origin_session_id === "string" ? ev.origin_session_id : undefined;
         const key = origin ? this.sessionKeys.get(origin) : undefined;
         this.log.info(hamsterLogLine(ev, ev.phase === "started" ? key : undefined));
+        const live = key ? this.settled.get(key) : undefined;
         this.events.publish(
           {
             t: "hamster",
             ...ev,
             ...(key ? { session_key: key } : {}),
-            ...(key?.startsWith("conversation:") ? { conversation_id: key.slice("conversation:".length) } : {}),
+            ...(key ? { conversation_id: this.conversationIdOf(key, live) } : {}),
+            ...(key && (live?.thread ?? threadOf(key)) ? { thread: live?.thread ?? threadOf(key) } : {}),
           },
           isDetail(ev),
         );
       });
     }
+    // I8: true once the report was spoken or delivered to its conversation; false: the runner tries again later
     api.onFinished((job: HamsterJob) =>
-      this.onHamster(job).catch((err) => this.log.error(`hamster ${job.id}: the assistant wasn't woken: ${(err as Error).message}`)),
+      this.onHamster(job).catch((err) => {
+        this.log.error(`hamster ${job.id}: the assistant wasn't woken: ${(err as Error).message}`);
+        return false;
+      }),
     );
     this.log.info("hamsters: finished jobs wake the assistant");
   }
 
-  private async onHamster(job: HamsterJob): Promise<void> {
+  /** Entries once made, by key, for synchronous lookups (kept in step with `entries`) */
+  private settled = new Map<string, Entry>();
+
+  /** Report a finished hamster job in the conversation that sent it. True when it reached that conversation (I8). */
+  async onHamster(job: HamsterJob): Promise<boolean> {
     // the conversation that sent it: open now, or saved (it continues from disk); else a session of its own
     let key: string | undefined;
     for (const [k, p] of this.entries) {
@@ -1026,6 +1404,10 @@ ${text}`;
         key = k;
         break;
       }
+    }
+    if (!key && job.origin?.sessionId) {
+      const k = this.sessionKeys.get(job.origin.sessionId);
+      if (k && !k.startsWith("early:") && (this.entries.has(k) || this.conversationFiles.get(k))) key = k;
     }
     if (!key && job.origin?.sessionFile) key = this.conversationFiles.keyFor(job.origin.sessionFile);
     key ??= `hamster:${job.id}`;
@@ -1041,50 +1423,93 @@ ${text}`;
         : "It didn't finish: say so briefly, and offer to try again if it still matters. ") +
       "If nobody needs to hear it, answer exactly [quiet].";
     const t0 = Date.now();
-    const { entry, speech, display } = await this.ownTurn(key, prompt);
-    this.log.info(`hamster ${job.type}#${job.id} (${job.status}) reported to ${key} in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${speech || "(nothing)"}`);
-    if (saysNothing(speech)) return;
-    this.publishNotice({
-      kind: "hamster",
-      text: speech,
-      ...(display !== speech ? { display } : {}),
-      ref: job.id,
-      note: job.type,
-      session_key: key,
-      session_id: entry.session.sessionId,
-      conversation_id: key.startsWith("conversation:") ? key.slice("conversation:".length) : undefined,
-      open_conversation_id: this.openId(entry),
-      satellite_id: entry.satellite_id,
-      device_id: entry.device_id,
-      person: entry.person,
-      quiet_s: quietSeconds(entry.lastRequest),
+    this.reporting.add(job.id);
+    let delivered = false;
+    try {
+      const { entry, speech, display } = await this.ownTurn(key, prompt);
+      this.log.info(`hamster ${job.type}#${job.id} (${job.status}) reported to ${key} in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${speech || "(nothing)"}`);
+      if (!saysNothing(speech)) {
+        await this.publishNotice(
+          {
+            kind: "hamster",
+            text: speech,
+            ...(display !== speech ? { display } : {}),
+            ref: job.id,
+            note: job.type,
+            session_key: key,
+            session_id: entry.session.sessionId,
+            conversation_id: this.conversationIdOf(key, entry),
+            open_conversation_id: this.openId(entry),
+            satellite_id: entry.satellite_id,
+            device_id: entry.device_id,
+            person: entry.person,
+            quiet_s: quietSeconds(entry.lastRequest),
+          },
+          entry,
+        );
+      }
+      delivered = true;
+      return true;
+    } finally {
+      this.reporting.delete(job.id);
+      this.traceJob(job, delivered, key);
+    }
+  }
+
+  /** agent.job: a background job and whether its report reached its conversation */
+  private traceJob(job: HamsterJob, reported: boolean, key: string): void {
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("pi-hamsters")];
+    let record: Record<string, unknown> | undefined;
+    try {
+      record = typeof api?.record === "function" ? api.record(job.id) : undefined;
+    } catch {
+      record = undefined;
+    }
+    const end = job.finished ?? Date.now();
+    const live = this.settled.get(key);
+    // the contract's `type` field of agent.job would replace the event's own type: the job's type is `job_type`
+    const { type: _recordType, ...rest } = (record ?? {}) as Record<string, unknown>;
+    this.trace.add("agent.job", {
+      job: job.id,
+      job_type: job.type,
+      model: job.model,
+      queued_ms: job.created !== undefined ? (job.started ?? end) - job.created : undefined,
+      run_ms: job.started !== undefined ? end - job.started : undefined,
+      status: job.status,
+      ...rest,
+      reported,
+      session: key,
+      thread: live?.thread ?? threadOf(key),
+      conversation_id: this.conversationIdOf(key, live),
     });
   }
 
   // ------------------------------------------------------------------------------------------ prompts from outside
 
-  /** Whether the model is working for someone right now: a turn running, or a session answering */
+  /** Whether the model is working for someone right now: a session answering */
   private async modelBusy(): Promise<boolean> {
     for (const p of this.entries.values()) {
       const e = await p.catch(() => undefined);
-      if (e && (e.run || e.session.isStreaming)) return true;
+      if (e && (e.lane.busy || e.session.isStreaming)) return true;
     }
     return false;
   }
 
-  /** Whether a conversation is going on: a turn running, or a request in the last minute */
+  /** Whether a conversation is going on: a session answering, or a request within conversation.active_s */
   async busy(now = Date.now()): Promise<boolean> {
+    const activeMs = this.tuning.num("conversation.active_s") * 1000;
     for (const p of this.entries.values()) {
       const e = await p.catch(() => undefined);
       if (!e || e.key === WARMUP_KEY) continue;
-      if (e.run || e.session.isStreaming || (e.lastRequest !== undefined && now - e.lastRequest < ACTIVE_MS)) return true;
+      if (e.lane.busy || e.session.isStreaming || (e.lastRequest !== undefined && now - e.lastRequest < activeMs)) return true;
     }
     return false;
   }
 
   /**
    * A prompt run from outside (runprompt.ts): in a new conversation of its own, in the background. What the
-   * assistant answers becomes a notice of kind `prompt` (nothing when it answers [quiet]).
+   * assistant answers becomes a notice of kind `prompt` (nothing when it answers [quiet], or when all it did was
+   * send a hamster: the job's report comes later, once).
    */
   async runPrompt(req: RunPromptRequest): Promise<{ started: boolean; reason?: string; conversation_id?: string }> {
     const text = promptText(this.cfg.cwd, req);
@@ -1097,28 +1522,41 @@ ${text}`;
     const t0 = Date.now();
     this.log.info(`prompt ${title ?? id} started in ${key} (${person ?? "self"}${req.file ? `, file ${req.file}` : ""}): "${text.slice(0, 100)}"`);
     void (async () => {
-      const { entry, speech, display } = await this.ownTurn(key, wrapped, { language: req.language });
+      const { entry, speech, display, tools } = await this.ownTurn(key, wrapped, { language: req.language });
       if (person) entry.person = person;
       this.log.info(`prompt ${title ?? id} done in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${speech || "(nothing)"}`);
       if (saysNothing(speech)) return;
-      this.publishNotice({
-        kind: "prompt",
-        text: speech,
-        ...(display !== speech ? { display } : {}),
-        title,
-        prompt: req.file ? undefined : text.slice(0, 2000),
-        started_by: person ? "person" : "self",
-        person,
-        session_key: key,
-        session_id: entry.session.sessionId,
-        conversation_id: id,
-        open_conversation_id: this.openId(entry),
-      });
+      if (dispatchedJob(tools)) {
+        this.log.info(`prompt ${title ?? id}: it sent a hamster, so its result comes with the job's report ([quiet] now)`);
+        return;
+      }
+      await this.publishNotice(
+        {
+          kind: "prompt",
+          text: speech,
+          ...(display !== speech ? { display } : {}),
+          title,
+          prompt: req.file ? undefined : text.slice(0, 2000),
+          started_by: person ? "person" : "self",
+          person,
+          session_key: key,
+          session_id: entry.session.sessionId,
+          conversation_id: id,
+          open_conversation_id: this.openId(entry),
+        },
+        entry,
+      );
     })().catch((err) => this.log.error(`prompt ${title ?? id} failed: ${(err as Error).message}`));
     return { started: true, conversation_id: id };
   }
 
   // ------------------------------------------------------------------------------------------ notices
+
+  /** Home Assistant's conversation id for a session: from a conversation key, else its latest request's */
+  private conversationIdOf(key: string, entry?: Entry): string | undefined {
+    if (key.startsWith("conversation:")) return key.slice("conversation:".length);
+    return entry?.conversationId;
+  }
 
   /**
    * The conversation id that opens this session again from Home Assistant (notices.ts openableId): its own when
@@ -1128,19 +1566,37 @@ ${text}`;
     if (entry.openId) return entry.openId;
     const file = entry.session.sessionFile;
     if (!file || entry.key === WARMUP_KEY || !fs.existsSync(file)) return undefined;
-    const cid = entry.key.startsWith("conversation:") ? entry.key.slice("conversation:".length) : undefined;
+    const cid = this.conversationIdOf(entry.key, entry);
     const id = cid ? openableId(cid) : newConversationId(entry.key.split(":")[0] || "s");
-    if (id !== cid) this.conversationFiles.set(`conversation:${id}`, file);
+    if (`conversation:${id}` !== entry.key) this.conversationFiles.set(`conversation:${id}`, file);
     entry.openId = id;
     return id;
   }
 
-  /** Something the assistant says by itself, for Home Assistant to deliver (notices.ts) */
-  publishNotice(n: Omit<Notice, "t">): void {
-    this.events.publish({ t: "notice", ...n });
-    this.log.info(`notice (${n.kind}${n.to ? ` to ${n.to}` : n.person ? `, ${n.person}` : ""}): ${n.text}`);
+  /**
+   * What goes on everything the assistant says by itself (I4): the thread it belongs to, and whether it asks for a
+   * reply (the decision model: conversation.notice_expects_answer_p; without one, whether it ends with a question)
+   */
+  private async noticeFields(entry: Entry | undefined, text: string): Promise<{ thread?: string; expects_answer: boolean }> {
+    const p = await this.decideP("expects_answer", text, entry ? this.lastAnswerBefore(entry, text) : "");
+    const expects = p !== undefined ? p >= this.tuning.num("conversation.notice_expects_answer_p") : expectsAnswerFallback(text);
+    const thread = entry?.thread ?? (entry ? threadOf(entry.key) : undefined);
+    return { ...(thread ? { thread } : {}), expects_answer: expects };
   }
 
+  /** What the assistant said before this text (the conversation it speaks up in) */
+  private lastAnswerBefore(entry: Entry, text: string): string {
+    const answers = entry.session.messages.filter((m: any) => m.role === "assistant").map((m) => assistantText(m as never).trim()).filter(Boolean);
+    const before = answers.at(-1) && toSpeech(answers.at(-1)!) === text ? answers.at(-2) : answers.at(-1);
+    return before ?? "";
+  }
+
+  /** Something the assistant says by itself, for Home Assistant to deliver (notices.ts) */
+  async publishNotice(n: Omit<Notice, "t">, entry?: Entry): Promise<void> {
+    const extra = await this.noticeFields(entry, n.text);
+    this.events.publish({ t: "notice", ...n, ...extra });
+    this.log.info(`notice (${n.kind}${n.to ? ` to ${n.to}` : n.person ? `, ${n.person}` : ""}${extra.expects_answer ? ", expects an answer" : ""}): ${n.text}`);
+  }
   private registerMessageTools(pi: any, holder: { entry?: Entry }): void {
     const text = (t: string) => ({ content: [{ type: "text", text: t }], details: {} });
     pi.registerTool({
@@ -1166,7 +1622,7 @@ ${text}`;
         const cid = newConversationId("msg");
         const from = holder.entry?.person;
         this.messages.add(cid, { to, from, text: message, created: Date.now() });
-        this.publishNotice({
+        void this.publishNotice({
           kind: "message",
           text: message,
           to,
@@ -1218,43 +1674,45 @@ ${text}`;
       description:
         `${LABELS_EXPLAINED} When someone tells you who they are (or who is speaking), remember their voice: ` +
         'the voice id from the label (e.g. "3f2a" from [unknown voice 3f2a]) and their name. Next time their ' +
-        "words come labelled with the name. Only the voice of the person telling you, in what they say now (never a " +
-        "voice heard earlier, e.g. from the TV). A known name again (\"it's me, Anders\" from an unknown voice) adds " +
-        "that recording to them, if it sounds like them. Also to rename a known voice (voice = the old name).",
+        "words come labelled with the name. Any voice heard in this conversation can be named, also several at " +
+        'once ("3f2a, 8536") when they were all the same person (a known voice missed now and then); never a voice ' +
+        "from another conversation or the TV. A known name again (\"it's me, Anders\" from an unknown voice) adds " +
+        "that recording to them, if it sounds like them. Also to rename a known voice (voice = the old name). " +
+        "The result says exactly what was remembered: tell them only that.",
       promptSnippet: "Remember who a voice belongs to ([unknown voice 3f2a] -> a name)",
       parameters: {
         type: "object",
         properties: {
-          voice: { type: "string", description: 'The voice id from the label, e.g. "3f2a"' },
+          voice: { type: "string", description: 'The voice id(s) from the label, e.g. "3f2a" or "3f2a, 8536"; or a known name to rename' },
           name: { type: "string", description: "Who it is, as you want to call them" },
         },
         required: ["voice", "name"],
       },
-      execute: async (_id: string, params: { voice: string; name: string }) => {
-        // only the voice that is talking now can be named: never one heard earlier (the TV, someone else)
-        const id = params.voice.trim().toLowerCase().replace(/^unknown voice\s*/, "");
-        const now = holder.entry?.speaking;
-        if (/^[0-9a-f]{4}$/.test(id) && now && now.id !== id) {
-          this.log.info(`voice_learn refused: ${id} is not the voice speaking now (${now.id ?? now.name})`);
-          return text(
-            `Not remembered: voice ${id} is not the one speaking to you now (that is ${now.id ? `unknown voice ${now.id}` : now.name}). ` +
-              "Only the voice that tells you who it is can be named: if this is them, use that id.",
-          );
-        }
-        try {
-          const r = await voices.learn(params.voice, params.name);
-          this.log.info(`voice ${params.voice} is now ${r.name}`);
-          return text(`Remembered: that voice is ${r.name}.`);
-        } catch (err) {
-          const msg = (err as Error).message;
-          if (/does not sound like/.test(msg)) {
-            return text(
-              `Not remembered: ${msg}. Say that you did not recognise the voice as theirs, and if it really is them, ` +
-                "ask them to say a longer sentence and try again with that voice.",
-            );
+      execute: async (_id: string, params: { voice: string | string[]; name: string }) => {
+        const name = String(params.name ?? "").trim();
+        if (!name) return text("Not remembered: say who it is (a name).");
+        const ids = requestedIds(params.voice);
+        if (!ids.length) return text("Not remembered: give the voice id from the label.");
+        const heard = holder.entry?.voiceIds ?? new Set<string>();
+        const outcomes: LearnOutcome[] = [];
+        for (const id of ids) {
+          // an id must have been heard in this conversation: never one from the TV or another room's talk
+          if (/^[0-9a-f]{4}$/.test(id) && !heard.has(id)) {
+            outcomes.push({ voice: id, ok: false, why: "not heard in this conversation" });
+            continue;
           }
-          return text(`Could not remember the voice: ${msg}`);
+          try {
+            const r = await voices.learn(id, name);
+            outcomes.push({ voice: id, ok: true, name: r.name });
+            this.log.info(`voice ${id} is now ${r.name}`);
+          } catch (err) {
+            const msg = (err as Error).message;
+            outcomes.push({ voice: id, ok: false, why: /does not sound like/.test(msg) ? `${msg}; a longer sentence may help` : msg });
+          }
         }
+        const report = learnReport(name, outcomes);
+        this.log.info(`voice_learn ${ids.join(", ")} -> ${name}: ${report}`);
+        return text(report);
       },
     });
     pi.registerTool({
@@ -1306,19 +1764,18 @@ ${text}`;
 
   private async expireConversations(): Promise<void> {
     try {
-      const gone = history.expire(sessionsDir(), this.cfg.conversationKeepDays, await this.filesInUse());
+      const gone = history.expire(sessionsDir(), this.tuning.num("memory.conversations_keep_d"), await this.filesInUse());
       if (gone.length) {
-        this.log.info(`deleted ${gone.length} saved conversation(s) older than ${this.cfg.conversationKeepDays} days`);
+        this.log.info(`deleted ${gone.length} saved conversation(s) older than ${this.tuning.num("memory.conversations_keep_d")} days`);
       }
     } catch (err) {
       this.log.error(`expiring saved conversations failed: ${(err as Error).message}`);
     }
   }
-
   private registerHistoryTools(pi: any, holder: { entry?: Entry }): void {
     const tz = () => this.tz;
     const text = (t: string) => ({ content: [{ type: "text", text: t }], details: {} });
-    const keep = this.cfg.conversationKeepDays;
+    const keep = this.tuning.num("memory.conversations_keep_d");
     const kept = keep > 0 ? `the last ${keep} days` : "all of them";
     const parseDay = (s?: string, end = false) => {
       if (!s?.trim()) return undefined;
@@ -1387,16 +1844,13 @@ ${text}`;
   }
 
   /**
-   * The speaker-labelled transcript as pi gets it: later stretches by unknown voices (TV, radio) left out, and
-   * a note about an unknown speaker: ask who is speaking (once, and again after PI_BRIDGE_VOICE_ASK_AGAIN_DAYS),
-   * or that the voice was heard before
+   * The words are an unknown voice's that may not have been said to pi (voiceText adds the note): not when they
+   * opened the conversation (the wake word or the talk button says they talk to pi), nor when the voice is the
+   * conversation's speaker (the turn service says so, or it spoke as the speaker before: #3)
    */
-  /**
-   * The words are an unknown voice's, maybe not said to pi (voiceText adds the note). Not when they opened the
-   * conversation: the wake word or the talk button says they talk to pi.
-   */
-  private unknownSpeaker(text: string, opening = false): boolean {
-    return !opening && Boolean(this.voices && filterVoices(text).speaker?.id);
+  private unknownSpeaker(entry: Entry, text: string, opening = false, hint = false): boolean {
+    if (!this.voices) return false;
+    return strangerInConversation({ id: filterVoices(text).speaker?.id, opening, speakers: entry.speakers, hint });
   }
 
   /** The first request of a conversation: after a wake word (the noise filter's first check), or a new session */
@@ -1404,22 +1858,37 @@ ${text}`;
     return screen === "first" || (!entry.requests && screen !== "retry");
   }
 
-  private async voiceText(key: string, text: string, playing?: string, opening = false): Promise<string> {
+  /**
+   * The speaker-labelled transcript as pi gets it: later stretches by unknown voices (TV, radio) left out, and
+   * a note about an unknown speaker: ask who is speaking (once, and again after voice.ask_again_d), or that it may
+   * be the TV. No note for the conversation's own speaker.
+   */
+  private async voiceText(
+    entry: Entry,
+    text: string,
+    playing?: string,
+    opening = false,
+    hint = false,
+  ): Promise<{ text: string; note: boolean }> {
     const f = filterVoices(text);
     if (f.dropped.length) {
-      this.log.info(`${key}: left out ${f.dropped.length} stretch(es) by other unknown voices: ${f.dropped.map((d) => `"${d.text.slice(0, 60)}"`).join(", ")}`);
+      this.log.info(`${entry.key}: left out ${f.dropped.length} stretch(es) by other unknown voices: ${f.dropped.map((d) => `"${d.text.slice(0, 60)}"`).join(", ")}`);
     }
-    if (f.speaker?.id && this.voices) {
-      const decision = await this.asker!.decide(f.speaker.id, Date.now(), opening);
-      return `${unknownSpeakerNote(f.speaker.id, decision, Date.now(), playing, opening)} ${f.text}`;
+    const id = f.speaker?.id;
+    if (id && this.voices) {
+      // the conversation's own speaker (it opened it, or the turn service says so): no note, nothing to ask again
+      if (entry.speakers.has(id) || (!opening && hint)) return { text: f.text, note: false };
+      const decision = await this.asker!.decide(id, Date.now(), opening);
+      return { text: `${unknownSpeakerNote(id, decision, Date.now(), playing, opening)} ${f.text}`, note: true };
     }
-    return f.text;
+    return { text: f.text, note: false };
   }
 
   private async tickWakeups(): Promise<void> {
     if (!this.cfg.wakeups) return;
+    const maxLate = this.tuning.num("jobs.wakeup_max_late_min") * 60_000;
     for (const w of this.wakeups.takeDue()) {
-      if (Date.now() - w.at > MAX_LATE_MS) {
+      if (Date.now() - w.at > maxLate) {
         this.log.info(`wake-up missed (the bridge was not running): ${describeWakeup(w, this.tz)}`);
         continue;
       }
@@ -1427,15 +1896,14 @@ ${text}`;
     }
   }
 
-  /** A short turn of its own for a due wake-up; the reply goes out on the event stream for Home Assistant */
-  private async fireWakeup(w: Wakeup): Promise<void> {
-    // in the conversation it was set in, when that is free (resumed from disk if let go); else a session of its own
+  /**
+   * A short turn of its own for a due wake-up, in the session it was set in (any key; resumed from disk if let go)
+   * when its turn comes there, else in a session of its own. The reply goes out on the event stream.
+   */
+  async fireWakeup(w: Wakeup): Promise<void> {
     let key = `wakeup:${w.id}`;
-    if (w.conversation_key) {
-      const live = this.entries.get(w.conversation_key);
-      const e = live ? await live.catch(() => undefined) : undefined;
-      if (e ? !e.run : this.conversationFiles.get(w.conversation_key)) key = w.conversation_key;
-    }
+    const s = sessionOf(w);
+    if (s && (this.entries.has(s) || (ConversationFiles.resumable(s) && this.conversationFiles.get(s)))) key = s;
     const tz = this.tz;
     let last: Pick<TurnRequest, "language" | "instructions"> = {};
     try {
@@ -1443,57 +1911,66 @@ ${text}`;
     } catch {
       // no turn yet since the first start
     }
+    let entry: Entry | undefined;
     try {
-      const entry = await this.entry(key, {
+      entry = await this.entry(key, {
         language: w.language ?? last.language,
         satellite_id: w.satellite_id,
         device_id: w.device_id,
       });
+      const e = entry;
       const created = new Date(w.created);
-      const prompt = this.decorate(
-        entry,
-        `[Wake-up] On ${dayLabel(created, tz)} at ${hhmm(created, tz)} you set this wake-up for now: "${w.note}". ` +
-          "You now speak up by yourself on the voice device, without being asked. Say it in one or two short " +
-          "sentences, as you would to the people in the room. End with a question if you want an answer.",
+      const r = await this.runOwn(
+        e,
+        "wakeup",
+        () =>
+          this.decorate(
+            e,
+            this.withCutOff(
+              e,
+              `[Wake-up] On ${dayLabel(created, tz)} at ${hhmm(created, tz)} you set this wake-up for now: "${w.note}". ` +
+                "You now speak up by yourself on the voice device, without being asked. Say it in one or two short " +
+                "sentences, as you would to the people in the room. End with a question if you want an answer.",
+            ),
+          ),
+        { waitMs: this.tuning.num("jobs.report_wait_s") * 1000 },
       );
-      entry.started ??= Date.now();
-      entry.device = w.satellite_id ?? w.device_id;
-      await entry.session.prompt(prompt, { expandPromptTemplates: false });
-      await entry.session.waitForIdle();
-      entry.lastUsed = Date.now();
-      entry.turns++;
-      const lastMsg = entry.session.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string };
-      if (lastMsg?.role === "assistant" && (lastMsg.stopReason === "error" || lastMsg.stopReason === "aborted")) {
-        throw new Error(lastMsg.errorMessage || lastMsg.stopReason);
-      }
-      const speech = toSpeech(assistantText(lastMsg as never));
+      e.device = e.satellite_id ?? w.satellite_id ?? e.device_id ?? w.device_id;
+      if (r.error) throw new Error(r.error);
+      const speech = toSpeech(r.answer);
       if (!speech) throw new Error("no reply");
       this.log.info(`wake-up ${w.id}: ${speech}`);
-      entry.person ??= w.person;
+      e.person ??= w.person;
       this.events.publish({
         t: "wakeup",
         wakeup_id: w.id,
-        satellite_id: w.satellite_id,
-        device_id: w.device_id,
-        session_id: entry.session.sessionId,
+        // the device the conversation was on last (#18)
+        satellite_id: e.satellite_id ?? w.satellite_id,
+        device_id: e.device_id ?? w.device_id,
+        session_id: e.session.sessionId,
         session_key: key,
-        conversation_id: key.startsWith("conversation:") ? key.slice("conversation:".length) : undefined,
-        open_conversation_id: this.openId(entry),
-        person: entry.person,
+        conversation_id: this.conversationIdOf(key, e),
+        open_conversation_id: this.openId(e),
+        person: e.person,
         note: w.note,
         text: speech,
+        ...(await this.noticeFields(e, speech)),
       });
     } catch (err) {
       this.log.error(`wake-up ${w.id} failed: ${(err as Error).message}`);
-      // still say something: the note itself
+      // still say something: what it was about (not the note-to-self as if it were the reply)
+      const text = `A reminder I set for now: ${w.note}`;
       this.events.publish({
         t: "wakeup",
         wakeup_id: w.id,
-        satellite_id: w.satellite_id,
-        device_id: w.device_id,
+        satellite_id: entry?.satellite_id ?? w.satellite_id,
+        device_id: entry?.device_id ?? w.device_id,
         person: w.person,
         note: w.note,
-        text: w.note,
+        text,
+        failed: true,
+        ...(entry?.thread ? { thread: entry.thread } : {}),
+        expects_answer: false,
       });
     }
   }
@@ -1506,6 +1983,19 @@ ${text}`;
     if (run.notForMe !== undefined) return;
     const to = run.writer ?? (run.buffer ? { write: (s: string) => run.buffer!.push(s) } : undefined);
     if (to) for (const line of held) to.write(line);
+  }
+
+  /** Spoken text goes out: counted for the timing, the trace and a cut-off note */
+  private emitText(run: Run, w: { write(s: string): unknown }, s: string): void {
+    if (!s) return;
+    w.write(`${JSON.stringify({ t: "text", d: s })}\n`);
+    run.sent += s;
+    if (s.trim()) {
+      run.lastTextAt = Date.now();
+      run.firstTextAt ??= Date.now();
+      run.spokeSomething = true;
+      run.timing.textSent(s.length);
+    }
   }
 
   private onEvent(entry: Entry, event: { type: string; [k: string]: any }): void {
@@ -1525,13 +2015,7 @@ ${text}`;
         const ame = event.assistantMessageEvent;
         if (typeof ame?.delta === "string") run.timing.llmDelta(ame.type === "text_delta" ? ame.delta.length : 0);
         if (ame?.type === "text_delta" && w && run.notForMe === undefined) {
-          const s = run.filter.push(ame.delta);
-          if (s) {
-            run.lastTextAt = Date.now();
-            run.spokeSomething ||= s.trim().length > 0;
-            run.timing.textSent();
-            w.write(`${JSON.stringify({ t: "text", d: s })}\n`);
-          }
+          this.emitText(run, w, run.filter.push(ame.delta));
         }
         break;
       }
@@ -1543,8 +2027,7 @@ ${text}`;
           const s = run.filter.flush();
           // separate consecutive assistant messages (e.g. "Let me check." ... tools ... "Done.")
           const sep = s.trim() || run.spokeSomething ? " " : "";
-          if (s || sep) w.write(`${JSON.stringify({ t: "text", d: `${s}${sep}` })}\n`);
-          run.spokeSomething ||= s.trim().length > 0;
+          if (s || sep) this.emitText(run, w, `${s}${sep}`);
         }
         if (run.hold && event.message?.role === "assistant") {
           const calls = toolCalls(event.message);
@@ -1581,10 +2064,11 @@ ${text}`;
 
   /**
    * Start the answer early (speculation.ts): a turn detection service thinks the request is complete. The
-   * conversation used last (a follow-up, within two minutes) or a new one; the output and tool calls wait.
+   * conversation used last (a follow-up, within two minutes) or a new one; the output and tool calls wait. It takes
+   * the session's lane only when that is free.
    */
   async prepare(text: string, turn?: number): Promise<boolean> {
-    if (!this.cfg.earlyAnswers) return false;
+    if (!this.tuning.flag("answer.early")) return false;
     if (this.early && sameRequest(this.early.text, text)) return true;
     if (this.early) await this.discardEarly("the speaker went on");
     // turn 1: a new conversation (each wake word starts one); later turns: the conversation used last
@@ -1607,31 +2091,26 @@ ${text}`;
       const p = this.create(key, last);
       this.entries.set(key, p);
       entry = await p;
+      this.settled.set(key, entry);
     }
     const media = this.lastMedia && Date.now() - this.lastMedia.at < 120_000 ? this.lastMedia.media : undefined;
     const opening = isNew || !entry.requests;
-    const voiced = await this.voiceText(key!, text, describeMedia(media), opening);
     // busy, or an interruption note is waiting (it belongs in front of the real request)
-    if (entry.run || this.early || this.interruption) {
+    const release = this.early || this.interruptions.peek(key!, Infinity) ? undefined : entry.lane.tryAcquire("early");
+    if (!release) {
       if (isNew) this.dispose(key!, entry);
       return false;
     }
+    const voiced = (await this.voiceText(entry, text, describeMedia(media), opening)).text;
     const contextSent = entry.contextSent;
     const leafBefore = entry.session.sessionManager.getLeafId();
     const prompt = this.decorate(entry, this.withWaiting(entry, voiced));
-    const run: Run = {
-      taskId: randomUUID(),
-      filter: new SpeechFilter(),
-      detached: false,
-      lastTextAt: 0,
-      lastAssistant: "",
-      spokeSomething: false,
-      timing: new TurnTiming(),
-      meta: {},
+    const run = this.newRun({
+      startIndex: entry.session.messages.length,
       buffer: [],
       gate: new Gate(),
-      hold: this.unknownSpeaker(text, opening) ? [] : undefined,
-    };
+      hold: this.unknownSpeaker(entry, text, opening) ? [] : undefined,
+    });
     entry.run = run;
     const session = entry.session;
     const done = session
@@ -1641,10 +2120,10 @@ ${text}`;
         () => undefined,
         (err) => (err as Error).message,
       );
-    const early: Early = { key: key!, entry, text, run, leafBefore, contextSent, isNew, done, at: Date.now() };
+    const early: Early = { key: key!, entry, text, run, leafBefore, contextSent, isNew, done, at: Date.now(), release };
     early.timer = setTimeout(() => {
       if (this.early === early) void this.discardEarly("no request came");
-    }, 20_000);
+    }, this.tuning.num("answer.early_keep_s") * 1000);
     this.early = early;
     this.log.info(`${key}: early answer started: "${text.slice(0, 80)}"`);
     return true;
@@ -1656,9 +2135,28 @@ ${text}`;
     for (const [key, p] of this.entries) {
       if (key === WARMUP_KEY || key.startsWith("early:")) continue;
       const e = await p.catch(() => undefined);
-      if (e && !e.run && Date.now() - e.lastUsed < maxAgeMs && (!best || e.lastUsed > best.lastUsed)) best = e;
+      if (e && !e.lane.busy && Date.now() - e.lastUsed < maxAgeMs && (!best || e.lastUsed > best.lastUsed)) best = e;
     }
     return best;
+  }
+
+  /**
+   * Back to before the first user message after `leafBefore`: navigating to it puts the session at that message's
+   * parent (pi may have put entries of its own, such as the model, between them)
+   */
+  private async rewind(entry: Entry, leafBefore: string | null): Promise<boolean> {
+    const sm = entry.session.sessionManager;
+    const all = sm.getEntries() as any[];
+    const from = leafBefore ? all.findIndex((x) => x.id === leafBefore) + 1 : 0;
+    const first = all.slice(from).find((x) => x.type === "message" && x.message?.role === "user");
+    if (!first) return false;
+    try {
+      await entry.session.navigateTree(first.id, { summarize: false });
+      return true;
+    } catch (err) {
+      this.log.error(`rewinding ${entry.key} failed: ${(err as Error).message}`);
+      return false;
+    }
   }
 
   /** Throw an early answer away: stop pi, and rewind the session (or drop the session made for it) */
@@ -1670,37 +2168,32 @@ ${text}`;
     e.run.gate!.open(false);
     await e.entry.session.abort().catch(() => undefined);
     await e.done;
-    await new Promise((r) => setTimeout(r, ABORT_SETTLE_MS)); // the model server lets go of the slot
+    await sleep(this.tuning.num("answer.abort_settle_ms")); // the model server lets go of the slot
     e.entry.run = undefined;
     if (e.isNew) {
       const file = e.entry.session.sessionManager.getSessionFile();
       this.dispose(e.key, e.entry);
       if (file) fs.rmSync(file, { force: true });
     } else {
-      // back to before the early prompt: navigating to its user message puts the session at that message's parent
-      const sm = e.entry.session.sessionManager;
-      const first = sm
-        .getEntries()
-        .find((x: any) => x.parentId === e.leafBefore && x.type === "message" && x.message?.role === "user");
-      if (first) await e.entry.session.navigateTree(first.id, { summarize: false }).catch((err: Error) => {
-        this.log.error(`rewinding the early answer failed: ${err.message}`);
-      });
+      await this.rewind(e.entry, e.leafBefore);
       e.entry.contextSent = e.contextSent;
     }
+    e.release();
     this.log.info(`${e.key}: early answer thrown away (${why}): "${e.text.slice(0, 60)}"`);
   }
 
   /**
    * The early answer for this request, if there is one: same words, and either the same conversation (a follow-up)
-   * or a new conversation that has no session yet. Any other early answer is thrown away first.
+   * or a new conversation that has no session yet. Any other early answer is thrown away first. A new session
+   * adopted takes the request's key everywhere (#30): its entry, its file and its hamsters' way back.
    */
   private async adoptEarly(key: string, text: string): Promise<Early | undefined> {
     const e = this.early;
     if (!e) return undefined;
     const fits = e.isNew ? !this.entries.has(key) : e.key === key;
     // the early text's voice label went to pi: it must be the same voice as in the final text
-    const sameVoice = firstLabel(e.text) === firstLabel(text);
-    if (!fits || !sameRequest(e.text, text) || !sameVoice || Date.now() - e.at > 20_000) {
+    const sameVoice = sameFirstVoice(e.text, text);
+    if (!fits || !sameRequest(e.text, text) || !sameVoice || Date.now() - e.at > this.tuning.num("answer.early_keep_s") * 1000) {
       await this.discardEarly(!fits ? "another conversation" : sameVoice ? "different words" : "another voice label");
       return undefined;
     }
@@ -1708,41 +2201,51 @@ ${text}`;
     clearTimeout(e.timer);
     if (e.isNew) {
       this.entries.delete(e.key);
+      this.settled.delete(e.key);
       e.entry.key = key;
+      e.entry.thread = threadOf(key);
+      e.key = key;
       this.entries.set(key, Promise.resolve(e.entry));
+      this.settled.set(key, e.entry);
+      this.sessionKeys.set(e.entry.session.sessionId, key);
+      const file = e.entry.session.sessionFile;
+      if (file) this.conversationFiles.set(key, file);
     }
     this.log.info(`${key}: early answer adopted (${Date.now() - e.at} ms ahead)`);
     return e;
   }
 
+  /** The agent.turn trace event of a request */
+  private traceTurn(tr: TurnTrace, timing: TurnTiming, outcome: string): void {
+    const j = timing.toJSON();
+    this.trace.add("agent.turn", {
+      ...tr,
+      outcome,
+      timing: { first_token: j.llm[0]?.first_token, first_text: j.first_text, done: j.done, detached: j.detached },
+      tools: j.tools.map((t) => ({ name: t.name, ms: t.ms })),
+    });
+  }
+
   async turn(req: TurnRequest, res: http.ServerResponse): Promise<void> {
     const text = (req.text ?? "").trim();
-    let key = req.session_key || req.conversation_id || "default";
+    const key = sessionKeyOf(req);
     res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-cache" });
     const send = (ev: BridgeEvent) => res.write(`${JSON.stringify(ev)}\n`);
     const timing = new TurnTiming();
-    // One conversation per person: a voice device's request goes to the speaker's conversation, which moves here
-    // once it has been quiet elsewhere; while it is active on another device, this device only overheard them
-    const device = req.satellite_id || req.device_id || undefined;
-    if (this.cfg.personSessions && device && key.startsWith("device:")) {
-      this.people.activeMs = this.cfg.activeSeconds * 1000;
-      const voices = filterVoices(text);
-      const person = personOf(req.user?.name, voices.speaker?.name);
-      const now = Date.now();
-      const route = this.people.route({ device, deviceKey: key, person, heard: voices.text, now, busy: (k) => this.running(k) });
-      if (route.kind === "elsewhere") {
-        this.log.info(
-          `${device}: ignored, ${route.why === "person" ? `${person} is talking on ${route.device}` : `${route.device} heard the same words`}: "${text.slice(0, 80)}"`,
-        );
-        timing.done = timing.now();
-        send({ t: "done", screened: "dismiss", timing });
-        res.end();
-        return;
-      }
-      if (route.moved) this.log.info(`${route.key}: conversation moves from ${route.moved} to ${device}`);
-      key = route.key;
-      this.people.taken(device, key, person, voices.text, now);
-    }
+    const arrived = Date.now();
+    const cps = this.tuning.num("answer.speech_cps");
+    const tr: TurnTrace = {
+      session: key,
+      thread: req.thread?.trim() || threadOf(key),
+      conversation_id: req.conversation_id,
+      satellite: req.satellite ?? req.satellite_id ?? undefined,
+      box_session: req.box_session,
+      turn: req.turn,
+      heard: text,
+      notes: [],
+      decision_queries: [],
+      ...(req.continuation ? { continuation: true } : {}),
+    };
     if (validTimeZone(req.time_zone)) this.haTimeZone = req.time_zone;
     this.rememberForWarmup(req);
     this.lastMedia = { at: Date.now(), media: req.media };
@@ -1754,24 +2257,35 @@ ${text}`;
     } catch (err) {
       send({ t: "error", message: `Could not start a pi session: ${(err as Error).message}` });
       res.end();
+      this.traceTurn(tr, timing, "error");
       return;
     }
+    tr.session_id = entry.session.sessionId;
+    tr.new_session = !entry.requests && !entry.summarizedBefore && (early ? early.isNew : entry.session.messages.length === 0);
     entry.lastUsed = Date.now();
     entry.lastRequest = Date.now();
-    entry.speaking = filterVoices(text).speaker;
+    entry.thread = req.thread?.trim() || threadOf(key) || entry.thread;
+    if (req.conversation_id) entry.conversationId = req.conversation_id;
+    // notices and wake-ups go to the device of the latest request, whatever the key (#18)
+    if (req.satellite_id || req.device_id) {
+      entry.satellite_id = req.satellite_id ?? null;
+      entry.device_id = req.device_id ?? null;
+    }
+    const filtered = filterVoices(text);
+    entry.speaking = filtered.speaker;
+    for (const id of voiceIds(text)) entry.voiceIds.add(id);
     entry.person = personOf(req.user?.name, entry.speaking?.name, entry.person);
     timing.session_ready = timing.now();
-    this.log.info(`${key}: turn${entry.person ? ` (${entry.person})` : ""}: "${text.slice(0, 100)}"`);
+    this.log.info(`${key}: turn${entry.person ? ` (${entry.person})` : ""}${req.continuation ? " (continuation)" : ""}: "${text.slice(0, 100)}"`);
 
-    // Speaker labels from the speech-to-text: background voices out, "who is speaking?" for an unknown voice
-    let prompt = text;
-    const heard = filterVoices(text).text;
+    let heard = filtered.text;
 
     // Woken by the TV? Then pi never sees this text: a remark about it (first), or a quiet end (retry)
     if (req.screen === "first" || req.screen === "retry") {
       const v = await this.screen(entry, req, heard);
       timing.screened = timing.now();
-      this.log.info(`${key}: screened (${req.screen}) in ${timing.screened - timing.session_ready} ms: ${v.verdict}`);
+      tr.screen = { stage: req.screen, p: v.probability, verdict: v.verdict };
+      this.log.info(`${key}: screened (${req.screen}) in ${timing.screened - (timing.session_ready ?? 0)} ms: ${v.verdict}`);
       if (v.verdict === "noise") {
         if (early) {
           this.early = early;
@@ -1787,44 +2301,77 @@ ${text}`;
         timing.done = timing.now();
         send({ t: "done", screened, timing });
         res.end();
+        if (screened === "dismiss") this.conversationEnded(entry, "dismissed");
+        this.traceTurn(tr, timing, "noise");
         return;
       }
     }
     const meta = { conversation_id: req.conversation_id, device_id: req.device_id, satellite_id: req.satellite_id };
-    // A voice device listens again after each answer: Jev judges, alongside the answer, whether the person wants
-    // the conversation to end (then the device stops listening after this reply)
-    let ending: Promise<number | undefined> = Promise.resolve(undefined);
-    if ((req.satellite_id || req.device_id) && heard.trim()) {
-      const before = [...entry.session.messages].reverse().find((m: any) => m.role === "assistant");
-      ending = this.endCheck(heard, before ? assistantText(before as never) : "").catch(() => undefined);
-    }
     const opening = Bridge.opening(entry, req.screen);
     entry.requests = (entry.requests ?? 0) + 1;
-    if (!early) {
-      prompt = await this.voiceText(key, text, describeMedia(req.media), opening);
-      if (req.screen === "retry") prompt = withScreenContext(prompt, req.screen_previous);
-      if (this.interruption && Date.now() - this.interruption.at < 60_000) {
-        prompt = `${interruptionNote(this.interruption)} ${prompt}`;
+    // the opener of a conversation is its speaker (no stranger note for them later: #3)
+    if (opening && filtered.speaker?.id) entry.speakers.add(filtered.speaker.id);
+    const isVoice = !!(req.satellite_id || req.device_id);
+    const before = this.lastAnswerText(entry);
+
+    // A voice device listens again after each answer: the decision model judges, alongside the answer, whether the
+    // person wants the conversation to end (then the device stops listening after this reply)
+    const ending = isVoice && heard.trim() ? this.decideP("end", heard, before, tr) : Promise.resolve(undefined);
+
+    // Said while the assistant talked (its voice was ducked): what did "stop" (or whatever it was) mean? (I7)
+    const maxNoteAge = this.tuning.num("interrupt.note_max_age_s") * 1000;
+    const interrupted = !!this.interruptions.peek(key, maxNoteAge);
+    // only on a clear signal (the device says so, or the turn service noted an interruption): a guess from the
+    // answer's length would take ordinary replies for "stop"
+    const talking = req.while_speaking === true || interrupted;
+    let control: Control | undefined;
+    let stopReading: StopReading | undefined;
+    if (talking && heard.trim() && !req.continuation && !early) {
+      const readings = await this.decideReadings("stop_meaning", heard, before, undefined, tr);
+      const ahead = readings ? clearlyAhead(readings, this.tuning.num("interrupt.stop_meaning_p")) : undefined;
+      if (ahead) {
+        stopReading = ahead.reading as StopReading;
+        control = STOP_CONTROL[stopReading];
+        tr.stop_meaning = stopReading;
+        this.log.info(`${key}: said while talking, meant ${stopReading} (${ahead.p.toFixed(2)})`);
+        // the answer before was stopped there (not when it was nothing: it goes on)
+        if (stopReading !== "nothing" && entry.lastAnswer && !interrupted) {
+          entry.cutOff = {
+            why: "stopped",
+            sent: entry.lastAnswer.text,
+            heardChars: heardChars(entry.lastAnswer.text, entry.lastAnswer.firstTextAt, arrived, cps),
+            at: arrived,
+          };
+        }
+        if (stopReading === "nothing" || stopReading === "end") {
+          // nothing for the agent to answer: the device acts on the verdict
+          if (stopReading === "nothing") this.interruptions.take(key, maxNoteAge);
+          timing.done = timing.now();
+          tr.control = control;
+          send({ t: "done", session_id: entry.session.sessionId, timing, control, ...(control === "end" ? { end: true } : {}) });
+          res.end();
+          if (control === "end") this.conversationEnded(entry, "ended");
+          this.traceTurn(tr, timing, control === "end" ? "ended" : "interrupted");
+          return;
+        }
       }
-      this.interruption = undefined;
-      // who is writing (or talking on their phone): the assistant can't tell that from the words
-      const user = req.user?.name?.trim();
-      if (user) prompt = `${userNote(user)} ${prompt}`;
-      prompt = this.withWaiting(entry, prompt);
-      // the first answer in the conversation of a message passed on: what was passed on, from whom
-      const passed = key.startsWith("conversation:") ? this.messages.take(key.slice("conversation:".length)) : undefined;
-      if (passed) {
-        const at = new Date(passed.created);
-        prompt = `${passedOnNote(passed, `${dayLabel(at, this.tz)} ${hhmm(at, this.tz)}`)} ${prompt}`;
-      }
-      prompt = this.decorate(entry, prompt);
     }
-    entry.started ??= Date.now();
-    entry.device = req.satellite_id ?? req.device_id ?? entry.device;
-    if (key.startsWith("person:")) {
-      // the conversation follows the person: wake-ups and notices go to the device they talk on now
-      entry.satellite_id = req.satellite_id;
-      entry.device_id = req.device_id;
+
+    // The speaker went on right after the end of the turn (I6): the answer started for the first part stops, and
+    // both parts are answered as one request
+    let continued: LastTurn | undefined;
+    if (req.continuation && !early) {
+      const lt = entry.lastTurn;
+      const windowMs = (this.tuning.num("turn.continue_window_s") + 10) * 1000;
+      if (lt && !lt.run.detached && (lt.running || (lt.finishedAt !== undefined && arrived - lt.finishedAt < windowMs))) {
+        continued = lt;
+        if (lt.running && entry.run === lt.run) {
+          lt.run.aborted = "continued";
+          lt.run.cutAt = arrived;
+          this.log.info(`${key}: the speaker went on: the answer started is stopped`);
+          await entry.session.abort().catch(() => undefined);
+        }
+      }
     }
 
     // The answer before was cut off (someone interrupted it: Home Assistant dropped its request) and is still
@@ -1832,38 +2379,115 @@ ${text}`;
     if (entry.run?.abandoned && entry.run !== early?.run) {
       const t0 = Date.now();
       void entry.session.abort().catch(() => undefined);
-      while (entry.run?.abandoned && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
-      await new Promise((r) => setTimeout(r, ABORT_SETTLE_MS)); // the model server lets go of the slot
+      const waitMs = this.tuning.num("answer.abandoned_wait_s") * 1000;
+      while (entry.run?.abandoned && Date.now() - t0 < waitMs) await sleep(50);
+      await sleep(this.tuning.num("answer.abort_settle_ms")); // the model server lets go of the slot
       this.log.info(`${key}: waited ${Date.now() - t0} ms for the interrupted answer to stop`);
     }
 
-    // Still working on an earlier (detached) request: queue this one behind it
-    if (entry.run && entry.run !== early?.run) {
-      entry.run.meta = meta;
-      entry.turns++;
-      entry.session.prompt(prompt, { streamingBehavior: "followUp", expandPromptTemplates: false }).catch((err) => {
-        this.log.error("follow-up failed", err);
-      });
+    const budgetMs = Math.max(0.2, req.budget_s ?? this.tuning.num("answer.budget_s")) * 1000;
+    const stopNote =
+      stopReading === "stop_media"
+        ? "[System: they said this while you were talking, and your voice was turned down. It most likely means: stop what is playing (music, the TV, a timer), not your answer.]"
+        : stopReading === "quiet_listen"
+          ? "[System: they said this while you were talking, and you stopped. If they only wanted you to stop and listen, answer exactly [quiet]; otherwise answer what they said.]"
+          : undefined;
+    const quietAllowed = stopReading === "quiet_listen";
+    const hint = req.same_speaker === true;
+
+    // The prompt, made when the session is free for it (the notes are about that moment)
+    const makePrompt = async (rewound: boolean): Promise<string> => {
+      if (early) return "";
+      let words = heard;
+      if (continued) {
+        // both parts as one request; if the first part's answer could not be taken back, say what it went on from
+        const rest = sameFirstVoice(continued.heard, heard) ? heard.replace(/^\s*\[[^\]\n]{1,60}\]\s*/, "") : heard;
+        words = rewound ? `${continued.heard} ${rest}` : rest;
+      }
+      const v = await this.voiceText(entry, continued ? words : text, describeMedia(req.media), opening, hint);
+      if (v.note) tr.notes.push("unknown-voice");
+      let prompt = v.text;
+      if (continued && !rewound) {
+        prompt = `[System: they went on right after: this continues what they said just before ("${continued.heard.slice(-300)}"), as one request.] ${prompt}`;
+        tr.notes.push("continuation");
+      }
+      if (continued && continued.run.sent.trim()) {
+        const c: CutOff = {
+          why: "continued",
+          sent: continued.run.sent,
+          heardChars: heardChars(continued.run.sent, continued.run.firstTextAt, continued.run.cutAt ?? arrived, cps),
+          at: arrived,
+        };
+        if (c.heardChars !== 0) {
+          prompt = `${cutOffNote(c)} ${prompt}`;
+          tr.notes.push("cut-off");
+        }
+      }
+      if (req.screen === "retry") prompt = withScreenContext(prompt, req.screen_previous);
+      const n = this.interruptions.take(key, maxNoteAge);
+      if (n) {
+        // the interruption note says what was heard: no second note about the same answer
+        prompt = `${interruptionNote(n)} ${prompt}`;
+        entry.cutOff = undefined;
+        tr.notes.push("interruption");
+      } else prompt = this.withCutOff(entry, prompt, tr.notes);
+      if (stopNote) {
+        prompt = `${stopNote} ${prompt}`;
+        tr.notes.push("stop");
+      }
+      // who is writing (or talking on their phone): the assistant can't tell that from the words
+      const user = req.user?.name?.trim();
+      if (user) prompt = `${userNote(user)} ${prompt}`;
+      prompt = this.withWaiting(entry, prompt, tr.notes);
+      // the first answer in the conversation of a message passed on: what was passed on, from whom
+      const passed = key.startsWith("conversation:") ? this.messages.take(key.slice("conversation:".length)) : undefined;
+      if (passed) {
+        const at = new Date(passed.created);
+        prompt = `${passedOnNote(passed, `${dayLabel(at, this.tz)} ${hhmm(at, this.tz)}`)} ${prompt}`;
+        tr.notes.push("passed-on");
+      }
+      return this.decorate(entry, prompt, tr.notes);
+    };
+    entry.started ??= Date.now();
+    entry.device = req.satellite_id ?? req.device_id ?? entry.device;
+
+    // The session's lane: an early answer holds it already; a task going on in the background, or anything that
+    // does not let go within the budget, means this request is answered as a turn of its own afterwards (#10–#12)
+    let release: Release | undefined = early?.release;
+    if (!release && entry.lane.holder !== "task") release = await entry.lane.acquire("turn", budgetMs);
+    if (!release) {
+      const taskId = randomUUID();
+      this.tasks.set(taskId, { task_id: taskId, session_key: key, state: "queued", started: Date.now(), seconds: 0 });
       send({ t: "text", d: req.busy_message || "I'm still working on the last thing. I'll get to that right after." });
-      send({ t: "done", queued: true, session_id: entry.session.sessionId });
+      timing.done = timing.now();
+      send({ t: "done", queued: true, task_id: taskId, session_id: entry.session.sessionId, timing });
       res.end();
+      this.log.info(`${key}: busy (${entry.lane.holder ?? "?"}): answered as its own turn ${taskId} afterwards`);
+      tr.queued = true;
+      tr.task_id = taskId;
+      this.traceTurn(tr, timing, "detached");
+      void this.followUp(entry, key, taskId, () => makePrompt(false), meta, req).catch((err) =>
+        this.log.error(`${key}: follow-up ${taskId} failed: ${(err as Error).message}`),
+      );
       return;
     }
 
+    let rewound = false;
+    if (continued && !continued.running && continued.leafAfter !== undefined && entry.session.sessionManager.getLeafId() === continued.leafAfter) {
+      rewound = await this.rewind(entry, continued.leafBefore);
+      if (rewound) this.log.info(`${key}: the first part and its answer were taken back; both parts go as one request`);
+    }
+    const prompt = await makePrompt(rewound);
+
     const run: Run = early
       ? early.run
-      : {
-          taskId: randomUUID(),
+      : this.newRun({
           writer: res,
-          filter: new SpeechFilter(),
-          detached: false,
-          lastTextAt: 0,
-          lastAssistant: "",
-          spokeSomething: false,
           timing,
           meta,
-          hold: this.unknownSpeaker(text, opening) ? [] : undefined,
-        };
+          startIndex: entry.session.messages.length,
+          hold: this.unknownSpeaker(entry, text, opening, hint) ? [] : undefined,
+        });
     if (early) {
       // what the early answer said so far goes out now, the rest as it comes; its tool calls may run
       for (const line of run.buffer ?? []) res.write(line);
@@ -1874,16 +2498,22 @@ ${text}`;
       run.gate!.open(true);
     }
     entry.run = run;
-    this.answering.add(key);
+    const lastTurn: LastTurn = {
+      run,
+      heard: continued && rewound ? `${continued.heard} ${heard}` : heard,
+      leafBefore: early ? early.leafBefore : entry.session.sessionManager.getLeafId(),
+      running: true,
+    };
+    entry.lastTurn = lastTurn;
     const started = Date.now();
-    const budgetMs = Math.max(2, req.budget_s ?? this.cfg.defaultBudgetS) * 1000;
+    const w = { write: (s: string) => res.write(s) };
 
     const detach = () => {
       if (run.detached || res.writableEnded) return;
       this.releaseHold(run);
       run.detached = true;
-      const rest = run.filter.flush();
-      if (rest) send({ t: "text", d: rest });
+      entry.lane.relabel("task");
+      this.emitText(run, w, run.filter.flush());
       timing.detached = timing.now();
       send({
         t: "detached",
@@ -1895,17 +2525,32 @@ ${text}`;
       res.end();
       this.tasks.set(run.taskId, { task_id: run.taskId, session_key: key, state: "running", started, seconds: 0 });
       this.log.info(`${key}: turn detached after ${Math.round((Date.now() - started) / 1000)}s as background task ${run.taskId}`);
+      tr.detached = true;
+      tr.task_id = run.taskId;
     };
-    const taskTimeoutMs = Math.max(1, this.cfg.taskTimeoutMinutes) * 60_000;
+    const taskTimeoutMs = Math.max(1, this.tuning.num("answer.task_timeout_min")) * 60_000;
     // Detach once the budget is used up while a tool works (a model that is only slow is waited for longer), but
     // never in the middle of a sentence that is being streamed
     const timer = setInterval(() => {
       const now = Date.now();
-      if (shouldDetach({ now, started, budgetMs, lastTextAt: run.lastTextAt, toolsRunning: run.toolsRunning ?? 0 })) detach();
+      if (
+        !run.aborted &&
+        shouldDetach({
+          now,
+          started,
+          budgetMs,
+          lastTextAt: run.lastTextAt,
+          toolsRunning: run.toolsRunning ?? 0,
+          slowFactor: this.tuning.num("answer.slow_factor"),
+          midSentenceMs: this.tuning.num("answer.mid_sentence_s") * 1000,
+        })
+      ) {
+        detach();
+      }
       // A background task must never run forever (e.g. a model going round in circles with its tools)
       if (run.detached && !run.timedOut && now - started > taskTimeoutMs) {
         run.timedOut = true;
-        this.log.info(`${key}: background task stopped after ${this.cfg.taskTimeoutMinutes} min`);
+        this.log.info(`${key}: background task stopped after ${this.tuning.num("answer.task_timeout_min")} min`);
         void entry.session.abort();
       }
     }, 250);
@@ -1914,36 +2559,56 @@ ${text}`;
       if (!run.detached && !res.writableFinished && entry.run === run) {
         this.log.info(`${key}: client went away, aborting`);
         run.abandoned = true;
+        run.aborted ??= "aborted";
+        run.cutAt ??= Date.now();
         void entry.session.abort();
       }
     });
 
     let error: string | undefined;
-    if (early) {
-      error = await early.done;
-    } else {
-      try {
-        await entry.session.prompt(prompt, { expandPromptTemplates: false });
-        await entry.session.waitForIdle();
-      } catch (err) {
-        error = (err as Error).message;
+    let answer = "";
+    let emptyRetries = 0;
+    try {
+      error = early ? await early.done : await this.promptIn(entry, prompt);
+      if (early && !error) error = failureOf(entry.session.messages);
+      answer = answerSince(entry.session.messages, run.startIndex);
+      // an empty answer is asked for again (answer.empty_retries), then a short fallback is said (#16)
+      const empty = () => saysNothing(toSpeech(answer)) && !(quietAllowed && saysNothing(answer) && answer.trim());
+      while (!error && !run.aborted && run.notForMe === undefined && empty() && emptyRetries < this.tuning.num("answer.empty_retries")) {
+        emptyRetries++;
+        this.log.info(`${key}: empty answer, asking again (${emptyRetries})`);
+        error = await this.promptIn(entry, this.decorate(entry, EMPTY_RETRY_NOTE));
+        answer = answerSince(entry.session.messages, run.startIndex);
       }
+    } finally {
+      clearInterval(timer);
+      entry.run = undefined;
+      entry.lastUsed = Date.now();
+      lastTurn.running = false;
+      lastTurn.finishedAt = Date.now();
+      lastTurn.leafAfter = entry.session.sessionManager.getLeafId();
+      if (run.notForMe === undefined && filtered.speaker?.id) entry.speakers.add(filtered.speaker.id);
+      if (run.aborted || run.abandoned) {
+        error ??= "aborted";
+      }
+      // the answer was cut off: the next prompt says so, and how much was heard (#7)
+      const cutWhy: CutWhy | undefined = run.aborted ?? (error && run.sent.trim() ? "error" : undefined);
+      if (cutWhy && cutWhy !== "continued" && !run.detached) {
+        entry.cutOff = {
+          why: cutWhy,
+          sent: run.sent,
+          heardChars: heardChars(run.sent, run.firstTextAt, run.cutAt ?? Date.now(), cps),
+          at: Date.now(),
+        };
+        tr.aborted = { why: cutWhy, heard_chars: entry.cutOff.heardChars };
+      }
+      if (!cutWhy && !run.detached) entry.lastAnswer = { text: run.sent, firstTextAt: run.firstTextAt };
+      else if (cutWhy) entry.lastAnswer = undefined;
+      release();
     }
-    clearInterval(timer);
-    entry.run = undefined;
-    this.answering.delete(key);
-    entry.lastUsed = Date.now();
-    entry.turns++;
-    // active on this device until the answer has been spoken
-    if (device) this.people.answered(device, key, Date.now() + speechMs(run.lastAssistant));
-
-    const last = entry.session.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string };
-    if (!error && last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
-      error = last.errorMessage || `Request ${last.stopReason}`;
-    }
-    if (run.timedOut) {
-      error = `it was still not done after ${this.cfg.taskTimeoutMinutes} minutes, so I stopped it`;
-    }
+    entry.userTurns++;
+    if (emptyRetries) tr.empty_retry = emptyRetries;
+    if (run.timedOut) error = `it was still not done after ${this.tuning.num("answer.task_timeout_min")} minutes, so I stopped it`;
 
     if (!run.detached && run.notForMe !== undefined) {
       // not said to pi: its remark (or nothing), then the voice device listens for someone it knows
@@ -1952,29 +2617,129 @@ ${text}`;
       timing.done = timing.now();
       send({ t: "done", screened: run.notForMe ? "noise" : "listen", session_id: entry.session.sessionId, timing });
       res.end();
+      this.traceTurn(tr, timing, "noise");
       return;
     }
     if (!run.detached) {
       this.releaseHold(run);
-      const rest = run.filter.flush();
-      if (rest) send({ t: "text", d: rest });
-      if (error) send({ t: "error", message: error });
+      if (!res.writableEnded) this.emitText(run, w, run.filter.flush());
+      if (run.aborted === "continued") {
+        // the request that continues it answers both parts
+        timing.done = timing.now();
+        if (!res.writableEnded) {
+          send({ t: "done", session_id: entry.session.sessionId, timing, continued: true });
+          res.end();
+        }
+        this.traceTurn(tr, timing, "continued");
+        return;
+      }
+      if (error && !res.writableEnded) send({ t: "error", message: error });
+      const quiet = quietAllowed && saysNothing(answer) && !!answer.trim();
+      if (!error && !quiet && saysNothing(toSpeech(answer)) && !res.writableEnded) {
+        // still nothing to say: a short fallback, never silence
+        this.emitText(run, w, toSpeech(req.empty_message || EMPTY_FALLBACK));
+        tr.empty = true;
+      }
+      if (quiet) control = "listen";
       const pEnd = await ending;
-      const end = pEnd !== undefined && pEnd >= END_THRESHOLD;
-      if (end) this.log.info(`${key}: the speaker ends the conversation (${pEnd.toFixed(2)})`);
+      if (pEnd !== undefined) tr.end_p = pEnd;
+      const end = pEnd !== undefined && pEnd >= this.tuning.num("conversation.end_p");
+      if (end) {
+        control = "end";
+        this.log.info(`${key}: the speaker ends the conversation (${pEnd.toFixed(2)})`);
+      }
       timing.done = timing.now();
-      send({ t: "done", session_id: entry.session.sessionId, timing, ...(end ? { end: true } : {}) });
-      res.end();
+      tr.control = control;
+      tr.answer = run.sent.trim() || undefined;
+      if (!res.writableEnded) {
+        send({ t: "done", session_id: entry.session.sessionId, timing, ...(end ? { end: true } : {}), ...(control ? { control } : {}) });
+        res.end();
+      }
+      if (end) this.conversationEnded(entry, "ended");
       this.log.info(`${key}: turn ${error ? `failed (${error})` : "done"}: ${timingLine(timing)}`);
+      this.traceTurn(tr, timing, error ? (run.aborted ? "interrupted" : "error") : tr.empty ? "empty" : control === "end" ? "ended" : "answered");
       return;
     }
-    const speech = toSpeech(run.lastAssistant);
+    await this.publishTask(entry, key, run.taskId, answer, error, started, meta, req);
+    timing.done = timing.now();
+    this.log.info(`${key}: background task ${run.taskId} ${error ? `failed (${error})` : "done"}: ${timingLine(timing)}`);
+    tr.answer = toSpeech(answer) || undefined;
+    this.traceTurn(tr, timing, "detached");
+  }
+
+  /**
+   * A request that came while its conversation was busy, answered as a turn of its own once the conversation is free
+   * (never mixed into another answer: #10, #11). Its answer is published like a background task's.
+   */
+  private async followUp(
+    entry: Entry,
+    key: string,
+    taskId: string,
+    makePrompt: () => Promise<string>,
+    meta: Run["meta"],
+    req: TurnRequest,
+  ): Promise<void> {
+    const started = Date.now();
+    let answer = "";
+    let error: string | undefined;
+    try {
+      const r = await this.runOwn(entry, "task", makePrompt, {
+        taskId,
+        limitMs: Math.max(1, this.tuning.num("answer.task_timeout_min")) * 60_000,
+        onStart: () => {
+          const t = this.tasks.get(taskId);
+          if (t) {
+            t.state = "running";
+            t.started = Date.now();
+          }
+        },
+      });
+      answer = r.answer;
+      error = r.error;
+      if (!error && !r.run.notForMe) entry.lastAnswer = undefined;
+      entry.userTurns++;
+    } catch (err) {
+      error = (err as Error).message;
+    }
+    await this.publishTask(entry, key, taskId, answer, error, started, meta, req, true);
+    this.trace.add("agent.turn", {
+      session: key,
+      session_id: entry.session.sessionId,
+      thread: entry.thread,
+      conversation_id: meta.conversation_id,
+      satellite: meta.satellite_id ?? undefined,
+      task_id: taskId,
+      followup: true,
+      answer: toSpeech(answer) || undefined,
+      outcome: error ? "error" : "answered",
+    });
+  }
+
+  /** A background task's result (or a follow-up's), from its own messages, on the event stream */
+  private async publishTask(
+    entry: Entry,
+    key: string,
+    taskId: string,
+    answer: string,
+    error: string | undefined,
+    started: number,
+    meta: Run["meta"],
+    req: TurnRequest,
+    followup = false,
+  ): Promise<void> {
+    let speech = error ? "" : toSpeech(answer);
+    if (!error && saysNothing(speech)) speech = toSpeech(req.empty_message || EMPTY_FALLBACK);
+    const extra = error ? { thread: entry.thread, expects_answer: false } : await this.noticeFields(entry, speech);
     this.events.publish({
       t: error ? "task_failed" : "task_done",
-      task_id: run.taskId,
+      task_id: taskId,
       session_key: key,
       session_id: entry.session.sessionId,
-      ...run.meta,
+      ...meta,
+      // the device of the conversation's latest request (#18)
+      satellite_id: entry.satellite_id ?? meta.satellite_id,
+      device_id: entry.device_id ?? meta.device_id,
+      conversation_id: this.conversationIdOf(key, entry) ?? meta.conversation_id,
       person: entry.person,
       open_conversation_id: this.openId(entry),
       // the request that started it counts: quiet since then, unless another one came meanwhile
@@ -1982,18 +2747,17 @@ ${text}`;
       text: error ? undefined : speech,
       error,
       seconds: Math.round((Date.now() - started) / 1000),
+      ...(followup ? { followup: true } : {}),
+      ...extra,
     });
-    const task = this.tasks.get(run.taskId);
+    const task = this.tasks.get(taskId);
     if (task) {
       task.state = error ? "failed" : "done";
       task.error = error;
       task.text = error ? undefined : speech;
       task.seconds = Math.round((Date.now() - started) / 1000);
     }
-    timing.done = timing.now();
-    this.log.info(`${key}: background task ${run.taskId} ${error ? `failed (${error})` : "done"}: ${timingLine(timing)}`);
   }
-
   /**
    * Was the text meant for the assistant? A classifier question (see screen.ts), else one short text verdict from
    * the chat model. Nothing goes into the session. Any failure lets the turn through.
@@ -2038,8 +2802,8 @@ ${text}`;
         const nothingPlays = input.media !== undefined && input.media.length === 0;
         const threshold =
           input.stage === "retry" && input.voice === "unknown" && !nothingPlays
-            ? Math.max(this.cfg.screenThreshold, this.cfg.screenUnknownThreshold)
-            : this.cfg.screenThreshold;
+            ? Math.max(this.tuning.num("conversation.meant_p"), this.tuning.num("conversation.meant_unknown_retry_p"))
+            : this.tuning.num("conversation.meant_p");
         if (probability >= threshold) return { verdict: "talk", probability };
         if (input.stage === "retry") return { verdict: "noise", probability };
         const remark = await this.remark(modelRuntime, model, input);
@@ -2186,28 +2950,31 @@ ${text}`;
     }
   }
 
-  /** A conversation is answering right now (a turn or a background task in it) */
-  private running(key: string): boolean {
-    if (this.answering.has(key)) return true;
-    for (const t of this.tasks.values()) if (t.session_key === key && t.state === "running") return true;
-    return false;
-  }
-
   /** Status of a background task: running, done or failed; undefined when unknown (or long forgotten) */
   task(id: string): TaskStatus | undefined {
     const now = Date.now();
     for (const [tid, t] of this.tasks) {
-      if (t.state !== "running" && now - t.started - t.seconds * 1000 > 3_600_000) this.tasks.delete(tid);
+      if (t.state !== "running" && t.state !== "queued" && now - t.started - t.seconds * 1000 > 3_600_000) this.tasks.delete(tid);
     }
     const t = this.tasks.get(id);
-    if (t?.state === "running") t.seconds = Math.round((now - t.started) / 1000);
+    if (!t) return undefined;
+    if (t.state === "running" || t.state === "queued") {
+      t.seconds = Math.round((now - t.started) / 1000);
+      // waiting for its turn counts as running for Home Assistant
+      return { ...t, state: "running" };
+    }
     return t;
   }
 
+  /** Stop whatever a session is doing; an answer stopped there gets the cut-off note (#7) */
   async abort(key: string): Promise<boolean> {
     const p = this.entries.get(key);
     const e = p && (await p.catch(() => undefined));
     if (!e) return false;
+    if (e.run && !e.run.aborted) {
+      e.run.aborted = "stopped";
+      e.run.cutAt = Date.now();
+    }
     await e.session.abort();
     return true;
   }
@@ -2230,6 +2997,8 @@ async function readJson(req: http.IncomingMessage): Promise<any> {
   }
   return body ? JSON.parse(body) : {};
 }
+
+const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
 export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = consoleLogger): http.Server {
   return http.createServer(async (req, res) => {
@@ -2258,6 +3027,16 @@ export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = co
         const p = await bridge.interruptCheck(body.text, String(body.assistant_said ?? ""));
         return p === undefined ? json(404, { error: "no classifier (TypeSafe key or PI_BRIDGE_SCREEN_MODEL)" }) : json(200, { interrupt: p });
       }
+      if (req.method === "POST" && url.pathname === "/v1/decide") {
+        let d;
+        try {
+          d = parseDecide(await readJson(req));
+        } catch (err) {
+          return json(400, { error: (err as Error).message });
+        }
+        const r = await bridge.decide(d);
+        return r === undefined ? json(404, { error: "no decision model (TypeSafe key or PI_BRIDGE_SCREEN_MODEL)" }) : json(200, r);
+      }
       if (req.method === "POST" && url.pathname === "/v1/prepare") {
         const body = await readJson(req);
         if (typeof body.text !== "string" || !body.text.trim()) return json(400, { error: "text is required" });
@@ -2267,8 +3046,30 @@ export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = co
       if (req.method === "POST" && url.pathname === "/v1/interruptions") {
         const body = await readJson(req);
         if (typeof body.text !== "string" || !body.text.trim()) return json(400, { error: "text is required" });
-        bridge.noteInterruption({ who: body.who ? String(body.who) : undefined, text: body.text, heard_part: body.heard_part ? String(body.heard_part) : undefined });
-        return json(200, { ok: true });
+        const key = await bridge.noteInterruption({
+          who: str(body.who),
+          text: body.text,
+          heard_part: str(body.heard_part),
+          session_key: str(body.session_key),
+          thread: str(body.thread),
+          conversation_id: str(body.conversation_id),
+          satellite_id: str(body.satellite_id) ?? str(body.satellite),
+        });
+        return json(200, { ok: true, ...(key ? { session_key: key } : {}) });
+      }
+      if (url.pathname === "/v1/tuning") {
+        if (req.method === "GET") return json(200, bridge.tuning.current);
+        if (req.method === "POST") {
+          try {
+            return json(200, bridge.applyTuning(await readJson(req)));
+          } catch (err) {
+            return json(400, { ok: false, error: (err as Error).message });
+          }
+        }
+      }
+      if (req.method === "GET" && url.pathname === "/v1/trace") {
+        const since = Number(url.searchParams.get("since") ?? 0);
+        return json(200, bridge.trace.since(Number.isFinite(since) ? since : 0));
       }
       if (req.method === "POST" && url.pathname === "/v1/prompt") {
         const body = await readJson(req);

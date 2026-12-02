@@ -95,3 +95,31 @@ test("wake-ups: stored, listed in time order, due ones taken out", () => {
   assert.equal(store.cancel(late.id)?.note, "later");
   assert.equal(store.list().length, 0);
 });
+
+test("memory: the summary keeps who spoke, also behind other notes (#19)", () => {
+  const msg = "[Time: 10:30] [Waiting for: hamster news (job a1, running 5 s): \"news\". These are on their way.] [Home Assistant user: Anders] Hi";
+  assert.equal(noteUser(msg), "Anders");
+  const lines = transcript([{ role: "user", content: msg }], (n) => n);
+  assert.equal(lines, "User (Anders): Hi");
+});
+
+test("memory: recent talk is what the person may go on with, not 'probably unrelated' (#2)", () => {
+  const now = new Date("2026-11-23T10:00:00Z");
+  const body = "Last conversation: Anders asked for the news; there was a hamster with more.\n- nothing";
+  const recent = contextBlock({ now, tz: TZ, note: { at: new Date("2026-11-23T09:50:00Z"), body } });
+  assert.match(recent, /most recent talk, which what the user says now may continue/);
+  assert.match(recent, /In it: "Anders asked for the news/);
+  assert.doesNotMatch(recent, /probably unrelated/);
+  const old = contextBlock({ now, tz: TZ, note: { at: new Date("2026-11-22T09:50:00Z"), body } });
+  assert.match(old, /probably unrelated/);
+});
+
+test("wake-ups go back to the session they were set in, whatever its key (#18)", async () => {
+  const { wakeupSessionKey, sessionOf } = await import("../src/wakeups.ts");
+  assert.equal(wakeupSessionKey("thread:t-1"), "thread:t-1");
+  assert.equal(wakeupSessionKey("device:kitchen"), "device:kitchen");
+  assert.equal(wakeupSessionKey("conversation:x"), "conversation:x");
+  assert.equal(wakeupSessionKey("hamster:j1"), undefined);
+  assert.equal(wakeupSessionKey("early:1"), undefined);
+  assert.equal(sessionOf({ id: "1", at: 0, note: "", created: 0, conversation_key: "conversation:old" }), "conversation:old");
+});

@@ -34,7 +34,11 @@ from homeassistant.helpers.selector import (
 )
 
 from .client import BridgeAuthError, BridgeError, PiBridgeClient
+from .announce import announce_mode
 from .const import (
+    ANNOUNCE_AUTO,
+    ANNOUNCE_OFF,
+    ANNOUNCE_ON,
     CONF_ANNOUNCE,
     CONF_BUDGET,
     CONF_BUSY_MESSAGE,
@@ -42,7 +46,6 @@ from .const import (
     CONF_DETACH_MESSAGE,
     CONF_FAILED_MESSAGE,
     CONF_NOISE_FILTER,
-    CONF_CONVERSATION,
     CONF_MEDIA_PLAYERS,
     CONF_PROMPT,
     CONF_RESET_HOURS,
@@ -170,11 +173,16 @@ class PiAgentOptionsFlow(OptionsFlow):
                         min=0.25, max=72, step=0.25, unit_of_measurement="h", mode=NumberSelectorMode.BOX
                     )
                 ),
-                vol.Required(CONF_ANNOUNCE): BooleanSelector(),
+                vol.Required(CONF_ANNOUNCE): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[ANNOUNCE_AUTO, ANNOUNCE_ON, ANNOUNCE_OFF],
+                        translation_key=CONF_ANNOUNCE,
+                        mode=SelectSelectorMode.LIST,
+                    )
+                ),
                 vol.Required(CONF_DETACH_MESSAGE): TextSelector(),
                 vol.Required(CONF_BUSY_MESSAGE): TextSelector(),
                 vol.Optional(CONF_FAILED_MESSAGE): TextSelector(),
-                vol.Optional(CONF_CONVERSATION, default=False): BooleanSelector(),
                 vol.Optional(CONF_NOISE_FILTER, default=True): BooleanSelector(),
                 vol.Optional(CONF_MEDIA_PLAYERS): EntitySelector(
                     EntitySelectorConfig(
@@ -188,6 +196,11 @@ class PiAgentOptionsFlow(OptionsFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                schema, {**DEFAULT_OPTIONS, **self.config_entry.options}
+                schema,
+                {
+                    **DEFAULT_OPTIONS,
+                    **self.config_entry.options,
+                    CONF_ANNOUNCE: announce_mode(self.config_entry.options.get(CONF_ANNOUNCE)),
+                },
             ),
         )

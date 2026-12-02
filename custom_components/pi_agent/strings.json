@@ -45,7 +45,6 @@
           "detach_message": "Message when a task continues in the background",
           "busy_message": "Message when pi is still busy",
           "failed_message": "Message when a background task fails",
-          "conversation": "Keep the conversation going",
           "noise_filter": "Ignore background speech after a false wake-up",
           "media_players": "Media players (or a TV's remote or plug) that may be what was heard",
           "workspace": "Working directory on the pi host",
@@ -53,15 +52,14 @@
         },
         "data_description": {
           "prompt": "Added to pi's system prompt (templates allowed). pi's own AGENTS.md, skills and extensions are always used.",
-          "reply_budget": "If pi is still working after this long, it says the background message and announces the answer on the same voice device when done.",
+          "reply_budget": "If pi is still working after this long, it says the background message and announces the answer on the same voice device when done. The shared conversation tuning's answer.budget_s, when set, takes precedence.",
           "reset_hours": "Only for one session per device: how long it must be quiet before pi starts a new session.",
           "workspace": "Leave empty to use the bridge's PI_BRIDGE_CWD.",
           "failed_message": "Announced when a background task fails, is stopped for taking too long, or gets lost. {error} is replaced by the reason (e.g. \"Sorry, that failed: {error}\"); the reason is always in the debug log.",
-          "conversation": "Voice devices listen again after every answer, so you can just go on talking (multi-turn). It ends when nobody says anything, or on the device's own stop words. Off: they only listen again when pi asks a question. Works best with turn detection on the device, which knows when you are done.",
           "noise_filter": "Wake words also fire on the TV or radio. Voice devices then first check whether what was heard after the wake word was meant for the assistant. If not, the assistant makes a remark about it and asks; if the answer is background noise too, it stops listening without a word. ESPHome devices need a fresh conversation per wake word (and a pi_agent_dismiss action to also end their own chat mode).",
           "media_players": "When an unknown voice speaks, the assistant is told which of these are playing or on, and what, so it can tell the TV or radio from a person. Pick every one that makes sound (a TV that is no media player in Home Assistant: its remote or plug); then nothing on also counts, and an unknown voice is more likely a person. Empty: every media player except the voice device's own, and only what is playing counts.",
           "debug": "Log every text to and from pi (what was heard, pi's replies, tool calls, background results) in the Home Assistant log and the logbook.",
-          "announce": "Results of long tasks, wake-ups and other notices are spoken on the voice device in the voice of the assistant that uses pi, or shown as a notification. Turn off when another integration (such as Kattio) or an automation delivers them: the pi_agent_notice event is always fired. ESPHome devices with a pi_agent_working action show that pi is working meanwhile."
+          "announce": "Results of long tasks, wake-ups and other notices: spoken on the voice device in the voice of the assistant that uses pi (listening for a reply when the notice expects one), or shown as a notification. Automatic: only when no other integration that delivers them (Kattio) is loaded, so nothing is said twice. The pi_agent_notice event is always fired. ESPHome devices with a conversation_control (or pi_agent_working) action show that pi is working meanwhile."
         }
       }
     }
@@ -71,6 +69,13 @@
       "options": {
         "per_conversation": "New pi session for every conversation",
         "per_device": "One ongoing pi session per device"
+      }
+    },
+    "announce": {
+      "options": {
+        "auto": "Automatic: unless another integration (Kattio) delivers them",
+        "on": "Always",
+        "off": "Never (only the events)"
       }
     }
   },

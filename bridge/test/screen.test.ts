@@ -73,7 +73,7 @@ test("the assistant may stay quiet about background noise, and the voice counts"
   assert.ok(isQuiet("QUIET") && isQuiet(" (quiet). ") && !isQuiet("quiet please"));
   assert.match(remarkPrompt({ stage: "first", text: "x" }), /only the word QUIET/);
   const c = classifierContext({ stage: "first", text: "and the financials", voice: "unknown" });
-  assert.match(c.state.voice, /often the TV/);
+  assert.match(String(c.state.voice), /often the TV/);
   assert.equal(classifierContext({ stage: "first", text: "x" }).state.voice, undefined);
   assert.match(screenMessage({ stage: "retry", text: "hi", previous: { heard: "h", said: "" }, voice: "known" }), /said nothing and listened[\s\S]*knows by name/);
   assert.match(withScreenContext("[Anders] hey", { heard: "h", said: "" }), /said nothing and listened.*what's up.*\] \[Anders\] hey$/);

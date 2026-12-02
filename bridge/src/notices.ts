@@ -21,6 +21,10 @@ export interface Notice {
   display?: string;
   /** the conversation it belongs to (Home Assistant's id), if any */
   conversation_id?: string;
+  /** the thread it belongs to (the voice layer's conversation: a reply continues it) */
+  thread?: string;
+  /** what it says asks for a reply (the decision model's verdict): speak it with start_conversation and listen */
+  expects_answer?: boolean;
   /** an id that continues the same pi session when Home Assistant gets it again (see openableId) */
   open_conversation_id?: string;
   session_key?: string;

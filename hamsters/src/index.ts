@@ -16,23 +16,30 @@ import { imageTool, registerImageProviders } from "./images.ts";
 import { describeJob, Runner, shared } from "./runner.ts";
 import { hamsterRuntime, MCP_TOOL, piExecute } from "./session.ts";
 import type { HamsterTool } from "./session.ts";
-import { loadTypes } from "./types.ts";
+import { loadTypes, typeIndex } from "./types.ts";
+import { hassTools, MCP_FILE } from "./hass.ts";
 import { markSeen } from "./seen.ts";
 import { WEB_TOOLS } from "./web.ts";
 
-export type { HamstersApi } from "./runner.ts";
+export type { HamstersApi, FinishedListener, JobRecord, RunnerTuning } from "./runner.ts";
 export type { Job } from "./jobs.ts";
 export type { HamsterEvent, StartedEvent, StepEvent, DoneEvent, Step } from "./trace.ts";
+
+const HASS = hassTools(MCP_FILE(getAgentDir()));
 
 /** Tools hamster types can name besides pi's built-in ones (read, bash, ...) and "mcp" */
 const HAMSTER_TOOLS = new Map<string, HamsterTool>([
   ...WEB_TOOLS.map((t) => [t.name, t] as [string, HamsterTool]),
   ["make_image", (c) => imageTool(c.models, c.type.imageModels, c.folder) as never],
+  [HASS.entities.name, HASS.entities],
+  ["ha_call", () => HASS.call()],
 ]);
 const TOOL_NOTES: Record<string, string> = {
   ollama_web_search: "search the web (needs OLLAMA_API_KEY)",
   ollama_web_fetch: "read a web page (needs OLLAMA_API_KEY)",
   make_image: "make images with the type's image_models, saved in its folder",
+  ha_entities: "find Home Assistant entities by name, id or area, with their state (HA_URL + HA_TOKEN, or HA's MCP server in mcp.json)",
+  ha_call: "one Home Assistant service call on entities (the same call twice in a job is refused)",
   read: "read files",
   write: "write files",
   edit: "edit files",
@@ -58,6 +65,7 @@ function runner(cwd: string): Runner {
       new JobStore(path.join(getAgentDir(), "hamsters-jobs.json")),
       () => loadTypes(typeDirs(cwd)),
       piExecute(HAMSTER_TOOLS, cwd),
+      { tuningFile: path.join(getAgentDir(), "hamsters-tuning.json") },
     );
     r.finishResult = (type, result) =>
       type.seen ? markSeen(result, path.join(getAgentDir(), "hamster-seen", `${type.name}.json`)) : result;
@@ -124,36 +132,57 @@ export default function hamsters(pi: ExtensionAPI): void {
   // image models of models.json (openai-images) for the assistant too (codemode's models.generateImages)
   registerImageProviders(pi, path.join(getAgentDir(), "models.json"), (e) => console.error(`[hamsters] ${e}`));
   const list = [...types.values()].map((t) => `- ${t.name}: ${t.description}`).join("\n") || "(none yet)";
+  // the short index goes into the system prompt: the assistant picks a type from it, without reading any file
+  const index = typeIndex(types.values()).replace(/^- /gm, "").replace(/\n/g, "; ");
 
   pi.registerTool({
     name: "hamster_send",
     label: "Send a hamster",
     description:
       "Send a hamster: a helper that does a longer job in the background with its own model and tools. Returns at " +
-      "once; you are told the result when it is done. The task must hold everything it needs: it can't ask. Types " +
-      "(and any you bred since):\n" +
+      "once; you are told the result when it is done. The task must hold everything it needs: it can't ask. Pick " +
+      "the type from this list (never look for type files). Types (and any you bred since):\n" +
       list,
-    promptSnippet: "Hand a longer job (news, research, images, ...) to a background helper",
+    promptSnippet: `Hand a job to a background helper. Types: ${index || "none yet"}`,
     parameters: {
       type: "object",
       properties: {
         type: { type: "string", description: "Which hamster (its type's name)" },
         task: { type: "string", description: "The job, with everything it needs to know" },
+        again: {
+          type: "boolean",
+          description: "Send it even though a job of this type with nearly the same task is on its way (only when asked to)",
+        },
       },
       required: ["type", "task"],
     } as any,
-    execute: async (_id: string, params: { type: string; task: string }, _signal: unknown, _update: unknown, ctx: any) => {
+    execute: async (
+      _id: string,
+      params: { type: string; task: string; again?: boolean },
+      _signal: unknown,
+      _update: unknown,
+      ctx: any,
+    ) => {
       const sessionId: string | undefined = ctx?.sessionManager?.getSessionId?.();
       if (sessionId) senders.set(sessionId, pi);
       try {
+        const same = params.again ? undefined : r.similar(params.type, params.task);
+        if (same) {
+          return text(
+            `Not sent: hamster ${same.type} is already on it (job ${same.id}, ${same.status === "done" ? "done, its result is on its way to you" : same.status}): ` +
+              `"${same.task.slice(0, 120)}". Its result comes by itself. To add to it, use hamster_steer; to send ` +
+              "another anyway (only if asked), send again with again: true.",
+          );
+        }
         const job = r.send(params.type, params.task, {
           sessionId,
           sessionFile: ctx?.sessionManager?.getSessionFile?.(),
           cwd: ctx?.cwd,
         });
         return text(
-          `Hamster ${job.type} is on it (job ${job.id}). You'll be woken with its result when it is done: don't ` +
-            "wait or check on it, and don't do its job yourself. Say it's on its way and end your turn.",
+          `Hamster ${job.type} is on it (job ${job.id}). Its result comes to you by itself when it is done: don't ` +
+            "wait or check on it, and don't do its job yourself. Say in a few words that it's on its way and end your " +
+            "turn; in a run with nobody listening, answer exactly [quiet].",
         );
       } catch (err) {
         return text((err as Error).message);

@@ -74,10 +74,20 @@ export class TurnTiming {
     }
   }
 
-  textSent(): void {
+  /**
+   * A piece of spoken text went out: while streaming, and also at the final flush (all of an answer can come
+   * there, e.g. one line that is judged whole: it must still count as text, never as "no text")
+   */
+  textSent(chars = 1): void {
+    if (chars <= 0) return;
     const t = this.now();
     this.first_text ??= t;
     this.sent.push(t);
+  }
+
+  /** Whether any text went out */
+  get sentText(): boolean {
+    return this.sent.length > 0;
   }
 
   toJSON() {
@@ -119,4 +129,9 @@ export function timingLine(t: TurnTiming): string {
   for (const tool of j.tools) parts.push(`tool ${tool.name} ${sec(tool.ms)} at ${sec(tool.start)}`);
   if (j.detached !== undefined) parts.push(`background at ${sec(j.detached)}`);
   return parts.join(", ");
+}
+
+/** Roughly how long speaking this text takes (ms), at `cps` characters a second (tuning answer.speech_cps) */
+export function speechMs(text: string, cps = 14): number {
+  return Math.round((text.trim().length / (cps > 0 ? cps : 14)) * 1000);
 }

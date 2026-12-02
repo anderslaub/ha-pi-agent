@@ -46,7 +46,8 @@ test("what a model writes that is not meant to be said stays unsaid", () => {
   assert.equal(toSpeech('[unknown voice 122f] speaks: "What are you doing"\n\nLet me check.'), "Let me check.");
   assert.equal(toSpeech('*[unknown voice 3ae3] speaks: "The double cation experience. Must be fun"*\n\nSo.'), "So.");
   assert.equal(toSpeech('"Anders" speaks: ". I\'m honest you"\n\nHm.'), "Hm.");
-  assert.equal(toSpeech("[System: the voice speaking] text\nOk."), "Ok.");
+  // an echoed note of the bridge goes, the rest of its line is said (#32)
+  assert.equal(toSpeech("[System: the voice speaking] text\nOk."), "text\nOk.");
   assert.equal(toSpeech("[Anders] — Hey, what's up? Fine."), "Hey, what's up? Fine.");
   assert.equal(toSpeech("voice_list {}"), "");
   // ordinary text is untouched: emphasis, a sentence that names a tool, italics in a line
@@ -60,4 +61,16 @@ test("a line that may be a stage direction is judged whole, also when streamed",
   out += f.push("*\nFine. ");
   out += f.flush();
   assert.equal(out.trim(), "Fine.");
+});
+
+test("an echoed note at the start of a line goes; the rest of the line is said (#32)", () => {
+  assert.equal(toSpeech("[Time: 10:42] Sure, the lights are on."), "Sure, the lights are on.");
+  assert.equal(toSpeech("[Waiting for: hamster news (job a1, running 5 s): \"news\"] The news is coming."), "The news is coming.");
+  assert.equal(toSpeech("[Time: 10:42] [System: note] Fine."), "Fine.");
+  assert.equal(toSpeech("[Time: 10:42]\nHello."), "Hello.");
+  // streamed: spoken as soon as the note is complete, sentence by sentence
+  const f = new SpeechFilter();
+  assert.equal(f.push("[Time: 10:"), "");
+  assert.equal(f.push("42] Sure. And"), "Sure.");
+  assert.equal(f.push(" more.") + f.flush(), " And more.");
 });

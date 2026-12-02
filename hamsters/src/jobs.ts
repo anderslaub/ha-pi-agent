@@ -35,8 +35,12 @@ export interface Job {
   /** the hamster's own session (its whole work) */
   sessionFile?: string;
   origin: Origin;
-  /** its end was handed to a listener (or the sending session): never twice */
+  /** its end was delivered: a listener said so (true), or the sending session got it. Never twice */
   reported?: boolean;
+  /** how often its end was handed to the listeners without being delivered */
+  attempts?: number;
+  /** why its end will never be reported (too old after a restart) */
+  dropped?: string;
 }
 
 /** Finished jobs kept */

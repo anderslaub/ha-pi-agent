@@ -13,7 +13,8 @@ stay free to talk while they work, and your context stays small: you only get th
 ## When to send one
 
 - The job takes reading, searching or making something, more than a quick look-up: the news, research on a
-  subject, images. `hamster_send` lists the types and what each is for: pick the one whose description fits.
+  subject, images. The types are listed in your tools (`hamster_send`: one line each): pick the one that fits.
+  **Never look for hamster files** (`ls`, `find`, `read`) to choose one: the list is all there is.
 - Don't send one for what you can answer at once yourself.
 - A hamster made for a task you do often (switching the lights a certain way, a weekly report) knows how to do
   it better than you remember: send it rather than working it out again. You can breed new ones: see the
@@ -29,15 +30,20 @@ stay free to talk while they work, and your context stays small: you only get th
      result the moment it is done, by itself.
    - **Never do its job yourself** meanwhile (searching, reading, writing its result to a file): that is what you
      sent it for, and you would tell the same thing twice.
-   - Each of your turns starts with what you're waiting for (`[Waiting for: ...]`): those jobs are on their way.
-     If someone asks for something one of them is doing, say it's coming rather than doing it again.
+   - A turn may start with what you're waiting for (`[Waiting for: ...]`): those jobs are on their way, some
+     already done with their result coming. If someone asks for something one of them is doing, say it's coming
+     rather than doing it again. `hamster_send` also refuses a job of the same type with nearly the same task
+     that is on its way and tells you which one has it; send it again (`again: true`) only when the person
+     clearly wants it done a second time.
    - In a prompt run (an automation woke you, nobody is listening yet): send the hamster and answer exactly
      `[quiet]`. Its result is delivered when it comes back.
 2. **The task is everything it knows**: it can't ask you or anyone. Write who it is for, what exactly is wanted,
    the language of the answer, and anything you know that helps (names, places, dates, the person's taste).
 3. **When it is done** you get a message starting with `[` (its type's report): the result, and the files it
-   made, if any. Do what that message asks: usually tell whoever asked, briefly and in your own words. If it
-   failed, say so in a sentence and offer to try again.
+   made, if any. That result is all you get of its work. Do what the message asks: usually tell whoever asked,
+   briefly and in your own words. If nobody needs to hear it (a small job someone saw happen), answer exactly
+   `[quiet]`. If it failed, say so in a sentence and offer to try again. Its result comes once: don't announce
+   it again in a later turn.
 4. **Files** a hamster makes (reports, images) are in `hamster-work/` in your working folder; the result names
    them. Read a report before answering questions about it.
 

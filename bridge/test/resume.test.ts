@@ -39,3 +39,8 @@ test("only the most recently used are kept", () => {
   assert.equal(files.get("conversation:504"), session);
   assert.equal(Object.keys(JSON.parse(fs.readFileSync(path.join(dir, "map.json"), "utf8"))).length, 500);
 });
+
+test("threads are continued from their file like conversations (I4)", () => {
+  assert.equal(ConversationFiles.resumable("thread:t-1a2b"), true);
+  assert.equal(ConversationFiles.resumable("device:x"), false);
+});

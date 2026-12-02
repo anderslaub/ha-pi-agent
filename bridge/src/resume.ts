@@ -1,8 +1,8 @@
 /**
  * Which saved pi session belongs to which Home Assistant conversation, kept on disk, so a conversation can be
  * continued after the bridge has let go of it (quiet for a while, or restarted): the session file is opened again
- * instead of starting a new one. Only for conversations (session_key "conversation:<id>"); a device's session is
- * started fresh after its quiet period, as before.
+ * instead of starting a new one. Only for conversations and threads (session_key "conversation:<id>",
+ * "thread:<id>"); a device's session is started fresh after its quiet period, as before.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -29,9 +29,9 @@ export class ConversationFiles {
     }
   }
 
-  /** Whether this session key may be continued from its file */
+  /** Whether this session key may be continued from its file: a conversation, or a thread (I4) */
   static resumable(key: string): boolean {
-    return key.startsWith("conversation:");
+    return key.startsWith("conversation:") || key.startsWith("thread:");
   }
 
   /** The session file to continue, if it still exists (old conversations are deleted after a while) */

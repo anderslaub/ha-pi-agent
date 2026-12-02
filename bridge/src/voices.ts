@@ -25,10 +25,12 @@ export interface VoicePart {
   name?: string;
   /** the id of an unknown voice ("3f2a") */
   id?: string;
+  /** an unknown voice without an id ("[unknown voice] ...": a turn service's early text), never a name */
+  unknown?: boolean;
   text: string;
 }
 
-const LABEL = /\[(?:unknown voice ([0-9a-f]{4})|([^\]\[]{1,40}))\]\s*/gi;
+const LABEL = /\[(?:unknown voice(?: ([0-9a-f]{4}))?|([^\]\[]{1,40}))\]\s*/gi;
 
 /** The labelled parts of a transcript; undefined when the text has no labels at its start */
 export function parseLabels(text: string): VoicePart[] | undefined {
@@ -43,7 +45,9 @@ export function parseLabels(text: string): VoicePart[] | undefined {
     const to = i + 1 < marks.length ? marks[i + 1].index! : s.length;
     const said = s.slice(from, to).trim();
     if (!said) continue;
-    parts.push(m[1] ? { id: m[1].toLowerCase(), text: said } : { name: m[2].trim(), text: said });
+    if (m[1]) parts.push({ id: m[1].toLowerCase(), text: said });
+    else if (m[2] === undefined) parts.push({ unknown: true, text: said });
+    else parts.push({ name: m[2].trim(), text: said });
   }
   return parts.length ? parts : undefined;
 }
@@ -54,9 +58,26 @@ export function stripLabels(text: string): string {
   return parts ? parts.map((p) => p.text).join(" ") : text;
 }
 
-export const voiceLabel = (p: VoicePart) => (p.name ? p.name : `unknown voice ${p.id}`);
+export const voiceLabel = (p: VoicePart) => (p.name ? p.name : p.id ? `unknown voice ${p.id}` : "unknown voice");
 
-const sameVoice = (a: VoicePart, b: VoicePart) => (a.name ? a.name === b.name : a.id === b.id);
+const sameVoice = (a: VoicePart, b: VoicePart) => (a.name ? a.name === b.name : !b.name && a.id === b.id);
+
+/**
+ * The voice label a transcript starts with, for comparing two texts of the same audio ("anders", "unknown voice
+ * 3f2a", "unknown voice" without an id, "" for none)
+ */
+export function firstVoice(text: string): VoicePart | undefined {
+  return parseLabels(text)?.[0];
+}
+
+/** Two first labels are the same voice: the same name, or both unknown (an id-less label matches any unknown id) */
+export function sameFirstVoice(a: string, b: string): boolean {
+  const x = firstVoice(a);
+  const y = firstVoice(b);
+  if (!x || !y) return !x && !y;
+  if (x.name || y.name) return (x.name ?? "").toLowerCase() === (y.name ?? "").toLowerCase();
+  return !x.id || !y.id || x.id === y.id;
+}
 
 export interface Filtered {
   text: string;
@@ -86,6 +107,7 @@ export function filterVoices(text: string): Filtered {
 /** Whose voice starts the text: one the assistant knows by name, an unknown one, or no labels (no speaker recognition) */
 export function speakerKind(text: string): "known" | "unknown" | undefined {
   const first = parseLabels(text)?.[0];
+  if (first?.unknown) return "unknown";
   if (!first || first.name === "?") return undefined;
   return first.name ? "known" : "unknown";
 }
@@ -117,11 +139,12 @@ export interface AskDecision {
 export class VoiceAsker {
   private local = new Map<string, number>();
   private readonly client: Pick<VoiceIndexClient, "list" | "asked">;
-  private readonly askAgainMs: number;
+  private readonly askAgain: () => number;
 
-  constructor(client: Pick<VoiceIndexClient, "list" | "asked">, askAgainMs: number) {
+  /** askAgainMs: a number, or read at each decision (tuning voice.ask_again_d) */
+  constructor(client: Pick<VoiceIndexClient, "list" | "asked">, askAgainMs: number | (() => number)) {
     this.client = client;
-    this.askAgainMs = askAgainMs;
+    this.askAgain = typeof askAgainMs === "number" ? () => askAgainMs : askAgainMs;
   }
 
   /** `always`: ask now whatever happened before (they started the conversation: see unknownSpeakerNote) */
@@ -135,7 +158,7 @@ export class VoiceAsker {
     const stored = voice?.asked ? voice.asked * 1000 : undefined;
     const askedBefore = Math.max(stored ?? -Infinity, this.local.get(id) ?? -Infinity);
     const before = Number.isFinite(askedBefore) ? askedBefore : undefined;
-    const ask = always || before === undefined || now - before >= this.askAgainMs;
+    const ask = always || before === undefined || now - before >= this.askAgain();
     if (ask) {
       this.local.set(id, now);
       await this.client.asked(id).catch(() => undefined);
@@ -248,4 +271,58 @@ export class VoiceIndexClient {
     this.cached = undefined;
     return this.call("speakers/asked", { voice });
   }
+}
+
+/**
+ * Whether an unknown speaker gets the note about a stranger (maybe the TV) in the middle of a conversation. Not
+ * when the turn service says it is the conversation's speaker (`hint`), nor when this voice already spoke as the
+ * speaker in this conversation (it opened it, or was answered as such): then it is the person the assistant is
+ * talking with, whose voice the labeller missed or never knew.
+ */
+export function strangerInConversation(o: {
+  id?: string;
+  opening: boolean;
+  /** voices (ids) that spoke as the conversation's speaker so far */
+  speakers: ReadonlySet<string>;
+  /** the turn service attributes these words to the conversation's speaker */
+  hint?: boolean;
+}): boolean {
+  if (!o.id || o.opening || o.hint) return false;
+  return !o.speakers.has(o.id);
+}
+
+/** The unknown voice ids in a transcript (every stretch, also those left out) */
+export function voiceIds(text: string): string[] {
+  return [...new Set((parseLabels(text) ?? []).map((p) => p.id).filter((id): id is string => !!id))];
+}
+
+/** The ids voice_learn is asked to name ("3f2a", "unknown voice 3f2a", "3f2a, 8536", a list) */
+export function requestedIds(voice: unknown): string[] {
+  const items = Array.isArray(voice) ? voice.map(String) : String(voice ?? "").split(/[,;]|\band\b/);
+  return [...new Set(items.map((v) => v.trim().toLowerCase().replace(/^\[?unknown voice\s*/, "").replace(/\]$/, "").trim()).filter(Boolean))];
+}
+
+export interface LearnOutcome {
+  voice: string;
+  ok: boolean;
+  /** why not (not heard in this conversation, does not sound like them, the service failed) */
+  why?: string;
+  name?: string;
+}
+
+/** What voice_learn says, exactly what was remembered and what was not */
+export function learnReport(name: string, outcomes: LearnOutcome[]): string {
+  const ok = outcomes.filter((o) => o.ok);
+  const not = outcomes.filter((o) => !o.ok);
+  const lines: string[] = [];
+  if (ok.length) lines.push(`Remembered as ${ok[0].name ?? name}: ${ok.map((o) => `voice ${o.voice}`).join(", ")}.`);
+  if (not.length) lines.push(`Not remembered: ${not.map((o) => `voice ${o.voice} (${o.why ?? "failed"})`).join("; ")}.`);
+  lines.push(
+    ok.length && !not.length
+      ? "Say so briefly if it fits."
+      : ok.length
+        ? "Tell them exactly which were remembered and which were not; never say more was remembered than this."
+        : "Nothing was remembered: tell them so, and never say that you remembered their voice.",
+  );
+  return lines.join(" ");
 }

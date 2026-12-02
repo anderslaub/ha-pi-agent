@@ -20,14 +20,25 @@ export interface Wakeup {
   satellite_id?: string | null;
   device_id?: string | null;
   language?: string;
-  /** the conversation it was set in ("conversation:<id>"): the wake-up continues it when it can */
+  /** the session it was set in (any key: "thread:<id>", "conversation:<id>", "device:<id>"): the wake-up continues it when it can */
+  session_key?: string;
+  /** older wake-ups: the conversation it was set in ("conversation:<id>") */
   conversation_key?: string;
   /** who that conversation was with */
   person?: string;
 }
 
-/** A wake-up the bridge was not running for is still done this late, else dropped */
+/** A wake-up the bridge was not running for is still done this late, else dropped (tuning jobs.wakeup_max_late_min) */
 export const MAX_LATE_MS = 30 * 60_000;
+
+/** The session a wake-up set in this session goes back to: any session a person talks in (not a job's or an early answer's) */
+export function wakeupSessionKey(key: string | undefined): string | undefined {
+  if (!key || /^(hamster|early|__warmup__)(:|$)/.test(key)) return undefined;
+  return key;
+}
+
+/** The session a wake-up was set in */
+export const sessionOf = (w: Wakeup) => w.session_key ?? w.conversation_key;
 
 export class WakeupStore {
   readonly file: string;

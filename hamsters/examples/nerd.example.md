@@ -14,7 +14,6 @@ result: |
   source as a Markdown link [name](https://...). The last line: "Report: <path of report.md>".
 report: |
   [The nerd hamster finished its research (job {id})]
-  The question: {task}
   TLDR:
   {result}
   Tell whoever asked the answer in a few sentences. Keep the links when you write; when you speak, say where it

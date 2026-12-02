@@ -5,6 +5,7 @@
  * together again. Listeners (the bridge) get them through `onEvent`; texts are cut to a size fit for logs.
  */
 import type { Job } from "./jobs.ts";
+import type { JobRecord } from "./runner.ts";
 
 /** What a step can be */
 export type StepKind = "task" | "assistant" | "tool" | "note" | "model_failed" | "images" | "squash";
@@ -45,8 +46,12 @@ export interface StartedEvent {
   tools: string[];
   /** how long it waited for a free place */
   waited_ms: number;
+  /** the same, by the trace contract's name */
+  queued_ms: number;
   origin_session_id?: string;
   at: number;
+  /** the trace contract's `agent.job` fields */
+  record: JobRecord;
 }
 
 export interface StepEvent extends Step {
@@ -69,6 +74,7 @@ export interface DoneEvent {
   /** from sent to finished, and the part it ran */
   total_ms: number;
   run_ms?: number;
+  queued_ms: number;
   turns?: number;
   steps: number;
   tokens_in: number;
@@ -81,6 +87,8 @@ export interface DoneEvent {
   session_file?: string;
   origin_session_id?: string;
   at: number;
+  /** the trace contract's `agent.job` fields (`reported` is false here: the end is handed over after this) */
+  record: JobRecord;
 }
 
 export type HamsterEvent = StartedEvent | StepEvent | DoneEvent;

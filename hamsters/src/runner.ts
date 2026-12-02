@@ -5,7 +5,9 @@
  * sent it gets the result (a terminal pi).
  */
 import { randomUUID } from "node:crypto";
-import { renderReport } from "./types.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { renderReport, typeIndex } from "./types.ts";
 import type { HamsterType, TypesResult } from "./types.ts";
 import { FINISHED, JobStore } from "./jobs.ts";
 import type { Job, Origin } from "./jobs.ts";
@@ -36,7 +38,33 @@ export interface RunResult {
 /** Runs one job with one model; throws when it couldn't (the next model is tried if nothing was done yet) */
 export type Execute = (spec: RunSpec) => Promise<RunResult>;
 
-export type FinishedListener = (job: Job) => void | Promise<void>;
+/**
+ * Hears of a job that ended. It answers whether the job's end was delivered (spoken, or handed to the conversation
+ * that sent it): `true` marks the job reported; `false` (or a throw) leaves it for a later try and the next
+ * listener. A listener that answers nothing (one written before answers were asked for) counts as delivered.
+ */
+export type FinishedListener = (job: Job) => boolean | void | Promise<boolean | void>;
+
+/** A job's start and end for a conversation trace (the `agent.job` event of the trace contract) */
+export interface JobRecord {
+  job: string;
+  type: string;
+  model: string;
+  /** from sent to started (or to now / its end, when it never started) */
+  queued_ms: number;
+  /** from started to finished (or to now, while it runs) */
+  run_ms?: number;
+  status: Job["status"];
+  reported: boolean;
+}
+
+/** The settings the runner takes from the conversation tuning (its `jobs` section) */
+export interface RunnerTuning {
+  /** jobs running at once, all types together (`jobs.max_running`) */
+  maxRunning: number;
+  /** a job that ended unreported (lost at a restart) longer ago than this is not reported (`jobs.lost_report_max_age_h`) */
+  lostReportMaxAgeH: number;
+}
 
 /** What other extensions (the bridge) use: globalThis[Symbol.for("pi-hamsters")] */
 export interface HamstersApi {
@@ -51,11 +79,54 @@ export interface HamstersApi {
   /** the message for the assistant about a job (its type's report when done) */
   describe(job: Job): string;
   types(): TypesResult;
+  /** the type index for the assistant's prompt: one short line per type */
+  index(): string;
+  /** a job's start/end fields for a trace (`agent.job`) */
+  record(id: string): JobRecord | undefined;
+  /**
+   * The conversation tuning (its nested sections as sent, `{jobs: {max_running, lost_report_max_age_h}}`, or
+   * dotted keys): applied at once and kept for the next start. Keys it doesn't own are ignored; a missing key
+   * means the default. Returns the settings in effect.
+   */
+  tune(tuning: Record<string, unknown>): RunnerTuning;
+  /** a job of this type with (nearly) the same task that is on its way: queued, running, or done but not yet told */
+  similar(type: string, task: string): Job | undefined;
 }
 
 export const API_KEY = Symbol.for("pi-hamsters");
-/** all types together at most this many at once */
+/** all types together at most this many at once (default of `jobs.max_running`) */
 export const MAX_RUNNING = 4;
+/** default of `jobs.lost_report_max_age_h` */
+export const LOST_REPORT_MAX_AGE_H = 2;
+/** a job whose end wasn't delivered is tried again after these delays (and with every new listener) */
+export const RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000];
+
+/** Tuning keys as the runner reads them: the nested section, or a dotted key */
+function tuningValue(t: Record<string, unknown>, section: string, key: string): unknown {
+  const sec = t[section];
+  if (sec && typeof sec === "object" && key in (sec as object)) return (sec as Record<string, unknown>)[key];
+  return t[`${section}.${key}`];
+}
+
+function positiveNumber(v: unknown): number | undefined {
+  const n = typeof v === "string" ? Number(v) : v;
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/** The words of a task that carry its meaning */
+function words(task: string): Set<string> {
+  return new Set(task.toLowerCase().normalize("NFKC").split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2));
+}
+
+/** Whether two tasks ask for the same: the same words, mostly (Jaccard ≥ 0.6) */
+export function sameTask(a: string, b: string): boolean {
+  const x = words(a);
+  const y = words(b);
+  if (!x.size || !y.size) return a.trim().toLowerCase() === b.trim().toLowerCase();
+  let both = 0;
+  for (const w of x) if (y.has(w)) both++;
+  return both / (x.size + y.size - both) >= 0.6;
+}
 
 export class Runner implements HamstersApi {
   private listeners = new Set<FinishedListener>();
@@ -63,6 +134,9 @@ export class Runner implements HamstersApi {
   private steerers = new Map<string, (note: string) => void | Promise<void>>();
   private eventListeners = new Set<EventListener>();
   private tallies = new Map<string, Tally>();
+  /** jobs whose end is being handed over now (never twice at once) */
+  private delivering = new Set<string>();
+  private retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** a job ended with no listener: handed to whoever sent it (set by the extension) */
   fallback?: (job: Job) => boolean;
   /** a done job's result, changed before it is reported (set by the extension: "seen before" marks) */
@@ -71,23 +145,95 @@ export class Runner implements HamstersApi {
   readonly store: JobStore;
   private readonly loadTypes: () => TypesResult;
   private readonly execute: Execute;
-  private readonly maxRunning: number;
+  private settings: RunnerTuning;
+  /** the settings a missing tuning key falls back to */
+  private readonly defaults: RunnerTuning;
+  /** where the last tuning is kept (none: not kept) */
+  private readonly tuningFile?: string;
+  /** delays before trying an undelivered end again (tests make them short) */
+  retryMs: number[] = RETRY_MS;
 
-  constructor(store: JobStore, loadTypes: () => TypesResult, execute: Execute, maxRunning = MAX_RUNNING) {
+  /**
+   * `options`: a number is the old `maxRunning`; `tuningFile` keeps the last tuning across restarts (it is read
+   * here, so lost jobs are judged by it before anyone tunes the runner).
+   */
+  constructor(
+    store: JobStore,
+    loadTypes: () => TypesResult,
+    execute: Execute,
+    options: number | { maxRunning?: number; lostReportMaxAgeH?: number; tuningFile?: string } = {},
+  ) {
     this.store = store;
     this.loadTypes = loadTypes;
     this.execute = execute;
-    this.maxRunning = maxRunning;
+    const o = typeof options === "number" ? { maxRunning: options } : options;
+    this.defaults = { maxRunning: o.maxRunning ?? MAX_RUNNING, lostReportMaxAgeH: o.lostReportMaxAgeH ?? LOST_REPORT_MAX_AGE_H };
+    this.settings = { ...this.defaults };
+    this.tuningFile = o.tuningFile;
+    if (this.tuningFile) {
+      try {
+        this.apply(JSON.parse(fs.readFileSync(this.tuningFile, "utf8")));
+      } catch {
+        // none yet
+      }
+    }
   }
 
   types(): TypesResult {
     return this.loadTypes();
   }
 
+  index(): string {
+    return typeIndex(this.loadTypes().types.values());
+  }
+
+  /** The settings in effect */
+  get tuning(): RunnerTuning {
+    return { ...this.settings };
+  }
+
+  private apply(t: Record<string, unknown>): void {
+    this.settings = {
+      maxRunning: Math.round(positiveNumber(tuningValue(t, "jobs", "max_running")) ?? this.defaults.maxRunning),
+      lostReportMaxAgeH: positiveNumber(tuningValue(t, "jobs", "lost_report_max_age_h")) ?? this.defaults.lostReportMaxAgeH,
+    };
+  }
+
+  tune(tuning: Record<string, unknown>): RunnerTuning {
+    const t = tuning && typeof tuning === "object" ? tuning : {};
+    this.apply(t);
+    if (this.tuningFile) {
+      try {
+        const jobs = { max_running: this.settings.maxRunning, lost_report_max_age_h: this.settings.lostReportMaxAgeH };
+        fs.mkdirSync(path.dirname(this.tuningFile), { recursive: true });
+        fs.writeFileSync(this.tuningFile, JSON.stringify({ jobs }, null, 1));
+      } catch (err) {
+        console.error(`[hamsters] could not keep the tuning in ${this.tuningFile}`, err);
+      }
+    }
+    // more places: waiting jobs may start now
+    this.pump();
+    return this.tuning;
+  }
+
+  record(id: string): JobRecord | undefined {
+    const job = this.store.get(id);
+    return job ? jobRecord(job, this.loadTypes().types.get(job.type)) : undefined;
+  }
+
+  similar(typeName: string, task: string): Job | undefined {
+    const name = typeName.trim().toLowerCase();
+    return this.store
+      .all()
+      .filter((j) => j.type === name && !j.dropped)
+      .filter((j) => j.status === "queued" || j.status === "running" || (j.status === "done" && !j.reported))
+      .find((j) => sameTask(j.task, task));
+  }
+
   onFinished(fn: FinishedListener): () => void {
     this.listeners.add(fn);
-    // jobs that ended while nobody listened (lost when pi stopped, among others)
-    for (const j of this.store.all()) if (FINISHED.includes(j.status) && j.reported === false) void this.report(j);
+    // jobs that ended while nobody listened, or whose end wasn't delivered (lost when pi stopped, among others)
+    for (const j of this.store.all()) if (FINISHED.includes(j.status) && !j.reported && !j.dropped) void this.report(j);
     return () => this.listeners.delete(fn);
   }
 
@@ -176,7 +322,7 @@ export class Runner implements HamstersApi {
     const { types } = this.loadTypes();
     for (const job of this.store.all()) {
       if (job.status !== "queued") continue;
-      if (this.running.size >= this.maxRunning) return;
+      if (this.running.size >= this.settings.maxRunning) return;
       const type = types.get(job.type);
       if (!type) {
         this.finish(job, "failed", { error: `the hamster type "${job.type}" is gone` });
@@ -203,8 +349,10 @@ export class Runner implements HamstersApi {
       models: type.models,
       tools: type.tools,
       waited_ms: job.started - job.created,
+      queued_ms: job.started - job.created,
       origin_session_id: job.origin.sessionId,
       at: job.started,
+      record: jobRecord(job, type),
     });
     const timer = setTimeout(
       () => ctl.abort(new Error(`took longer than ${type.timeoutMinutes} minutes`)),
@@ -270,6 +418,7 @@ export class Runner implements HamstersApi {
 
   private finish(job: Job, status: Job["status"], fields: Partial<Job>): void {
     Object.assign(job, fields, { status, finished: Date.now(), reported: false });
+    if (!job.started) job.model ??= this.loadTypes().types.get(job.type)?.models[0];
     this.store.save();
     const t = this.tally(job);
     this.tallies.delete(job.id);
@@ -281,6 +430,7 @@ export class Runner implements HamstersApi {
       model: job.model,
       total_ms: job.finished! - job.created,
       ...(job.started ? { run_ms: job.finished! - job.started } : {}),
+      queued_ms: (job.started ?? job.finished!) - job.created,
       turns: job.turns,
       steps: t.steps,
       tokens_in: t.tokens_in,
@@ -292,29 +442,79 @@ export class Runner implements HamstersApi {
       session_file: job.sessionFile,
       origin_session_id: job.origin.sessionId,
       at: job.finished!,
+      record: jobRecord(job),
     });
     void this.report(job);
   }
 
+  /** Too old to be told: it ended unreported longer ago than `jobs.lost_report_max_age_h` (a lost one: since it started) */
+  private tooOld(job: Job, now = Date.now()): boolean {
+    const since = job.status === "lost" ? (job.started ?? job.created) : (job.finished ?? job.created);
+    return now - since > this.settings.lostReportMaxAgeH * 3_600_000;
+  }
+
+  /**
+   * Hands a job's end to the listeners (or, with none, to the session that sent it). It is marked reported only
+   * when one says it was delivered (I8); otherwise it is tried again later and with the next listener.
+   */
   private async report(job: Job): Promise<void> {
-    if (job.reported) return;
-    if (this.listeners.size) {
-      job.reported = true;
+    if (job.reported || job.dropped || this.delivering.has(job.id)) return;
+    if (this.tooOld(job)) {
+      job.dropped = `ended unreported more than ${this.settings.lostReportMaxAgeH} h ago`;
       this.store.save();
-      for (const fn of this.listeners) {
-        try {
-          await fn(job);
-        } catch (err) {
-          console.error(`[hamsters] a listener failed for job ${job.id}`, err);
-        }
-      }
       return;
     }
-    if (this.fallback?.(job)) {
+    clearTimeout(this.retryTimers.get(job.id));
+    this.retryTimers.delete(job.id);
+    this.delivering.add(job.id);
+    let delivered = false;
+    try {
+      if (this.listeners.size) {
+        for (const fn of [...this.listeners]) {
+          try {
+            const ok = await fn(job);
+            if (ok === true || ok === undefined) delivered = true;
+          } catch (err) {
+            console.error(`[hamsters] a listener failed for job ${job.id}`, err);
+          }
+        }
+      } else if (this.fallback?.(job)) {
+        delivered = true;
+      }
+    } finally {
+      this.delivering.delete(job.id);
+    }
+    if (delivered) {
       job.reported = true;
       this.store.save();
+      return;
     }
+    if (!this.listeners.size) return; // the next listener (or the sender's next session) gets it
+    job.attempts = (job.attempts ?? 0) + 1;
+    this.store.save();
+    const wait = this.retryMs[job.attempts - 1];
+    if (wait === undefined) return; // given up until the next listener
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(job.id);
+      void this.report(job);
+    }, wait);
+    timer.unref?.();
+    this.retryTimers.set(job.id, timer);
   }
+}
+
+/** A job's fields for a trace (`agent.job`): times so far while it waits or runs */
+export function jobRecord(job: Job, type?: HamsterType, now = Date.now()): JobRecord {
+  const end = job.finished ?? now;
+  return {
+    job: job.id,
+    type: job.type,
+    model: job.model ?? type?.models[0] ?? "",
+    queued_ms: (job.started ?? end) - job.created,
+    ...(job.started ? { run_ms: end - job.started } : {}),
+    status: job.status,
+    reported: !!job.reported,
+  };
 }
 
 /** The process's runner (made by the first extension instance that loads) */

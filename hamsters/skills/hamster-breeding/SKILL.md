@@ -42,24 +42,27 @@ first; say what it will do and which model it uses (some cost money per use).
 name: lights            # short, lowercase (a-z 0-9 - _); the file name when left out
 description: >-         # what it does and when to send it: you choose hamsters by this
   Switches and dims the lights, by room or scene. Send it for "turn on/off/dim the lights in ...".
+index: switch or dim lights by room (seconds)    # its line in the type index in your prompt (short)
 models: [provider/model, provider/other-model]   # tried in this order (from hamster_supplies)
-thinking: low           # off, minimal, low, medium, high (for models that think)
-tools: [mcp]            # only what it needs
+thinking: off           # off, minimal, low, medium, high (for models that think)
+tools: [ha_entities, ha_call]                    # only what it needs
 image_models: []        # for make_image (image models from hamster_supplies)
-max_turns: 12           # default 20
-timeout_minutes: 3      # default 10
-concurrency: 1          # jobs of this type at once, default 2
-result: |               # the form of its final answer
+max_turns: 4            # default 20
+timeout_minutes: 1      # default 10
+concurrency: 2          # jobs of this type at once, default 2
+result: |               # the form of its final answer: this is what comes back into the chat
   One line: what it did, or what it couldn't do and why.
-report: |               # the message you get when it is done (optional)
+report: |               # the message you get when it is done (optional; default: header + result)
   [Lights (job {id})] {result}
-  Tell whoever asked in a few words, only if something went wrong or they are waiting for it.
 ---
 The instructions (its system prompt): everything it knows. ...
 ```
 
-`report` placeholders: `{name}` `{id}` `{status}` `{task}` `{result}` `{error}` `{files}`; a line whose
-placeholders are all empty is left out. Without `report` you get the task, result and files.
+`report` placeholders: only `{name}` `{id}` `{status}` `{task}` `{result}` `{error}` `{files}`; a line whose
+placeholders are all empty is left out. Anything else (`{room}`, `{lamp}`) is never filled: it is taken out and
+`hamster_supplies` lists the file with a warning. Details of one job (the room) belong in its **result**: make
+the `result` form ask for them. Keep `report` to the result and, if needed, one line on what to do with it; the
+task is known already. Without `report` you get `[Hamster <name>, job <id>: done]`, the result and its files.
 
 ### Tools
 
@@ -68,8 +71,11 @@ placeholders are all empty is left out. Without `report` you get the task, resul
 - `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`: files and commands. Its working folder is its own
   (`hamster-work/<date>-<name>-<id>/` in your folder); files it makes there are listed in its result. Give
   `bash` and `write` only to hamsters that need them.
+- `ha_entities`, `ha_call`: Home Assistant, the fast way: one search (by room, name or id, with states and
+  areas) and one service call on all the entities found, which returns their states after it. For hamsters
+  that switch or set things in the home (lights, covers, scenes). No shell, no files.
 - `mcp`: the MCP servers (Home Assistant among them), through `codemode` scripts (`tools.mcp__<server>__<tool>`)
-  and `tool_search`. For hamsters that control or read the home.
+  and `tool_search`. Slower: for hamsters that need more of the home than a search and a call.
 
 ### The instructions
 
@@ -79,7 +85,8 @@ stranger:
 - Its job in one sentence, and what it must not do (only the lights, never locks or alarms).
 - The facts you worked out, concretely: entity ids, areas, action names and their fields, file paths, sources,
   quirks ("the hallway light is a switch, not a light: it can't dim"; "the kitchen spots are a group").
-- The steps, in order, and how it checks that it worked (read the state back).
+- The steps, in order, and how it knows it worked: `ha_call` returns the states after the call, so no second
+  call "to be sure", and no switching off and on again.
 - What to do when something doesn't fit (an unknown room: do nothing and say so).
 
 Keep it short and specific (most are 10 to 40 lines); facts beat general advice. The task you send carries the
@@ -102,6 +109,7 @@ A loose pencil sketch of {task}, on white paper, soft shading, no text.
 
 ### Models
 
-Choose from `hamster_supplies`. A small, fast model for simple, well-described work (lights, a fixed report); a
-larger one for reading, judging and writing (research). List a second one in case the first is unavailable.
+Choose from `hamster_supplies`. A small, fast model for simple, well-described work (lights, a fixed report),
+with thinking off, few tools and a low `max_turns`: such a hamster is done in seconds. A larger one for reading,
+judging and writing (research). List a second one in case the first is unavailable.
 Never write keys or passwords in a hamster file.

@@ -14,10 +14,13 @@ export function shouldDetach(s: {
   budgetMs: number;
   lastTextAt: number;
   toolsRunning: number;
+  /** tuning answer.slow_factor */
   slowFactor?: number;
+  /** tuning answer.mid_sentence_s, in ms */
+  midSentenceMs?: number;
 }): boolean {
   const ran = s.now - s.started;
-  if (ran <= s.budgetMs || s.now - s.lastTextAt <= 1500) return false;
+  if (ran <= s.budgetMs || s.now - s.lastTextAt <= (s.midSentenceMs ?? 1500)) return false;
   return s.toolsRunning > 0 || ran > s.budgetMs * (s.slowFactor ?? 3);
 }
 
@@ -57,7 +60,12 @@ export interface WaitingJob {
   task: string;
   created: number;
   started?: number;
-  origin?: { sessionId?: string };
+  finished?: number;
+  /** its end was handed over (pi-hamsters sets it once the report was delivered) */
+  reported?: boolean;
+  /** given up (ended unreported too long ago): never reported */
+  dropped?: string;
+  origin?: { sessionId?: string; sessionFile?: string };
 }
 
 export interface WaitingTask {
@@ -73,20 +81,39 @@ const short = (t: string, n = 90) => {
   return one.length > n ? `${one.slice(0, n)}…` : one;
 };
 
+const FINISHED = ["done", "failed", "cancelled", "lost"];
+
+/** This conversation's session (its id, its file) */
+export interface WaitingSession {
+  key: string;
+  sessionId?: string;
+  sessionFile?: string;
+  /** jobs whose report the bridge is handing over right now */
+  reporting?: ReadonlySet<string>;
+}
+
 /**
- * "[Waiting for: ...]": the hamsters still out (queued or running) and this conversation's own work going on in
- * the background, so the assistant never starts on what is already on its way. Empty when there is nothing.
+ * "[Waiting for: ...]": this conversation's own work that is on its way, so the assistant never starts on it again:
+ * hamsters it sent that are queued or running, those that are done but whose report has not reached it yet, and
+ * its own answer still working in the background. Other conversations' work is not its business. Empty when there
+ * is nothing.
  */
-export function waitingNote(jobs: WaitingJob[], tasks: WaitingTask[], key: string, sessionId: string | undefined, now: number): string {
+export function waitingNote(jobs: WaitingJob[], tasks: WaitingTask[], session: WaitingSession, now: number): string {
   const parts: string[] = [];
+  const ours = (j: WaitingJob) =>
+    (!!session.sessionId && j.origin?.sessionId === session.sessionId) ||
+    (!!session.sessionFile && j.origin?.sessionFile === session.sessionFile);
   for (const j of jobs) {
-    if (j.status !== "running" && j.status !== "queued") continue;
-    const since = mins(now - (j.started ?? j.created));
-    const where = j.origin?.sessionId && sessionId && j.origin.sessionId !== sessionId ? ", sent in another conversation" : "";
-    parts.push(`hamster ${j.type} (job ${j.id}, ${j.status} ${since}${where}): "${short(j.task)}"`);
+    if (!ours(j)) continue;
+    if (j.status === "running" || j.status === "queued") {
+      const since = mins(now - (j.started ?? j.created));
+      parts.push(`hamster ${j.type} (job ${j.id}, ${j.status} ${since}): "${short(j.task)}"`);
+    } else if (FINISHED.includes(j.status) && ((!j.reported && !j.dropped) || session.reporting?.has(j.id))) {
+      parts.push(`hamster ${j.type} (job ${j.id}, ${j.status}; its report is on its way to you): "${short(j.task)}"`);
+    }
   }
   for (const t of tasks) {
-    if (t.state !== "running" || t.session_key !== key) continue;
+    if (t.state !== "running" || t.session_key !== session.key) continue;
     parts.push(`your own earlier answer, still working in the background (${mins(now - t.started)}${t.tool ? `, now: ${short(t.tool, 60)}` : ""})`);
   }
   if (!parts.length) return "";

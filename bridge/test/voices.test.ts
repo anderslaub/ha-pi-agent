@@ -81,7 +81,7 @@ test("whose voice starts a transcript", () => {
 
 test("an unknown voice that opened the conversation is asked who it is, also when asked before", async () => {
   const DAY = 86_400_000;
-  const asker = new VoiceAsker({ list: async () => ({ known: [], recent: [] }), asked: async () => ({}) }, 30 * DAY);
+  const asker = new VoiceAsker({ list: async () => ({ known: [], recent: [] }), asked: async () => ({ id: "3f2a" }) }, 30 * DAY);
   assert.equal((await asker.decide("3f2a", 0)).ask, true);
   assert.equal((await asker.decide("3f2a", 1000)).ask, false);
   const again = await asker.decide("3f2a", 2000, true);
@@ -90,4 +90,41 @@ test("an unknown voice that opened the conversation is asked who it is, also whe
   assert.match(note, /ask who is speaking/);
   assert.match(note, /voice_learn \(voice "3f2a"\)/);
   assert.doesNotMatch(note, /not_for_me|TV/);
+});
+
+test("an unknown voice label without an id is no person called 'unknown voice' (#30)", async () => {
+  const { parseLabels, sameFirstVoice, speakerKind } = await import("../src/voices.ts");
+  const { personOf } = await import("../src/notices.ts");
+  const parts = parseLabels("[unknown voice] turn on the light");
+  assert.deepEqual(parts, [{ unknown: true, text: "turn on the light" }]);
+  assert.equal(personOf(undefined, (parts![0] as { name?: string }).name), undefined);
+  assert.equal(speakerKind("[unknown voice] hi"), "unknown");
+  // the early text's id-less label and the final text's id are the same voice; a name is not
+  assert.ok(sameFirstVoice("[unknown voice] hi", "[unknown voice 3f2a] hi"));
+  assert.ok(!sameFirstVoice("[unknown voice] hi", "[Anders] hi"));
+  assert.ok(sameFirstVoice("[Anders] hi", "[anders] hi"));
+});
+
+test("the conversation's own speaker gets no stranger note (#3)", async () => {
+  const { strangerInConversation, voiceIds } = await import("../src/voices.ts");
+  const speakers = new Set(["4e37"]);
+  assert.equal(strangerInConversation({ id: "4e37", opening: false, speakers }), false, "it spoke as the speaker before");
+  assert.equal(strangerInConversation({ id: "8536", opening: false, speakers, hint: true }), false, "the turn service says it is them");
+  assert.equal(strangerInConversation({ id: "8536", opening: false, speakers }), true);
+  assert.equal(strangerInConversation({ id: "8536", opening: true, speakers }), false, "opening: asked who it is instead");
+  assert.deepEqual(voiceIds("[unknown voice 4e37] yeah [Anders] ok [unknown voice 8536] tv"), ["4e37", "8536"]);
+});
+
+test("voice_learn: several ids at once, and a report of exactly what was remembered (#5)", async () => {
+  const { learnReport, requestedIds } = await import("../src/voices.ts");
+  assert.deepEqual(requestedIds("4e37, unknown voice 8536 and [unknown voice 1a2b]"), ["4e37", "8536", "1a2b"]);
+  assert.deepEqual(requestedIds(["4E37"]), ["4e37"]);
+  const mixed = learnReport("Anders", [
+    { voice: "4e37", ok: true, name: "Anders" },
+    { voice: "9999", ok: false, why: "not heard in this conversation" },
+  ]);
+  assert.match(mixed, /Remembered as Anders: voice 4e37\./);
+  assert.match(mixed, /Not remembered: voice 9999 \(not heard in this conversation\)/);
+  assert.match(mixed, /never say more was remembered/);
+  assert.match(learnReport("Anders", [{ voice: "9999", ok: false, why: "x" }]), /never say that you remembered/);
 });

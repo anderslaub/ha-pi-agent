@@ -5,13 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { JobStore } from "../src/jobs.ts";
 import type { Job } from "../src/jobs.ts";
-import { Runner } from "../src/runner.ts";
+import { jobRecord, Runner, sameTask } from "../src/runner.ts";
 import type { Execute, RunSpec } from "../src/runner.ts";
 import type { HamsterType } from "../src/types.ts";
 
 const type = (over: Partial<HamsterType> = {}): HamsterType => ({
   name: "news",
   description: "d",
+  index: "d",
   models: ["a/one", "b/two"],
   tools: [],
   imageModels: [],
@@ -20,6 +21,7 @@ const type = (over: Partial<HamsterType> = {}): HamsterType => ({
   concurrency: 1,
   result: "",
   report: "",
+  seen: false,
   prompt: "p",
   file: "/x/news.md",
   ...over,
@@ -140,7 +142,7 @@ test("cancelling: a running job is stopped, a waiting one never starts", async (
 
 test("jobs running when pi stopped are lost, and reported to the first listener", async () => {
   const s = store();
-  s.add({ id: "j1", type: "news", task: "x", status: "running", created: 1, origin: {} });
+  s.add({ id: "j1", type: "news", task: "x", status: "running", created: Date.now() - 60_000, origin: {} });
   const again = new JobStore(s.file);
   assert.equal(again.get("j1")?.status, "lost");
   const r = new Runner(again, types(type()), fake(() => "x").execute);
@@ -264,4 +266,201 @@ test("the trace of a note and a squash", async () => {
   assert.equal(events[1].text, "only Danish news");
   assert.equal(events.at(-1).status, "cancelled");
   void release;
+});
+
+// ------------------------------------------------------------------------------ I8: reported only when delivered
+
+test("I8: a job is marked reported only when a listener says it was delivered; false leaves it for a retry", async () => {
+  const r = new Runner(store(), types(type()), fake(() => "Lights on.").execute);
+  r.retryMs = [20];
+  const answers = [false, true];
+  const seen: string[] = [];
+  r.onFinished(async (j) => {
+    seen.push(j.id);
+    return answers.shift() ?? true;
+  });
+  const job = r.send("news", "x");
+  await tick();
+  assert.equal(seen.length, 1);
+  assert.equal(r.get(job.id)?.reported, false);
+  assert.equal(r.get(job.id)?.attempts, 1);
+  await tick(60);
+  assert.equal(seen.length, 2);
+  assert.equal(r.get(job.id)?.reported, true);
+  assert.equal(r.record(job.id)?.reported, true);
+});
+
+test("I8: a listener that throws counts as not delivered; the next listener gets the job, once", async () => {
+  const s = store();
+  const r = new Runner(s, types(type()), fake(() => "x").execute);
+  r.retryMs = [];
+  const off = r.onFinished(() => {
+    throw new Error("session busy");
+  });
+  const job = r.send("news", "x");
+  await tick();
+  assert.equal(r.get(job.id)?.reported, false);
+  off();
+  const got: string[] = [];
+  r.onFinished(async (j) => {
+    got.push(j.id);
+    return true;
+  });
+  await tick();
+  assert.deepEqual(got, [job.id]);
+  assert.equal(r.get(job.id)?.reported, true);
+  // kept on disk
+  assert.equal(new JobStore(s.file).get(job.id)?.reported, true);
+});
+
+test("I8: a listener that answers nothing (written before I8) still counts as delivered", async () => {
+  const r = new Runner(store(), types(type()), fake(() => "x").execute);
+  r.onFinished(() => undefined);
+  const job = r.send("news", "x");
+  await tick();
+  assert.equal(r.get(job.id)?.reported, true);
+});
+
+test("I8: a job is never handed over twice at once (a new listener while it is being delivered)", async () => {
+  const r = new Runner(store(), types(type()), fake(() => "x").execute);
+  let release!: (v: boolean) => void;
+  let calls = 0;
+  r.onFinished(() => {
+    calls++;
+    return new Promise<boolean>((res) => (release = res));
+  });
+  r.send("news", "x");
+  await tick();
+  r.onFinished(() => {
+    calls++;
+    return true;
+  });
+  await tick();
+  assert.equal(calls, 1);
+  release(true);
+  await tick();
+});
+
+test("#17: jobs lost at a restart longer ago than jobs.lost_report_max_age_h are dropped, younger ones reported", async () => {
+  const s = store();
+  const now = Date.now();
+  s.add({ id: "old", type: "news", task: "x", status: "running", created: now - 3 * 3_600_000, started: now - 3 * 3_600_000, origin: {} });
+  s.add({ id: "young", type: "news", task: "y", status: "running", created: now - 60_000, started: now - 60_000, origin: {} });
+  const again = new JobStore(s.file);
+  const r = new Runner(again, types(type()), fake(() => "x").execute);
+  const got: string[] = [];
+  r.onFinished((j) => {
+    got.push(j.id);
+    return true;
+  });
+  await tick();
+  assert.deepEqual(got, ["young"]);
+  assert.match(r.get("old")?.dropped ?? "", /more than 2 h ago/);
+  assert.equal(r.get("old")?.reported, false);
+
+  // the tuning's age limit
+  const s2 = store();
+  s2.add({ id: "j", type: "news", task: "x", status: "running", created: now - 30 * 60_000, started: now - 30 * 60_000, origin: {} });
+  const r2 = new Runner(new JobStore(s2.file), types(type()), fake(() => "x").execute);
+  r2.tune({ jobs: { lost_report_max_age_h: 0.25 } });
+  const got2: string[] = [];
+  r2.onFinished((j) => {
+    got2.push(j.id);
+    return true;
+  });
+  await tick();
+  assert.deepEqual(got2, []);
+  assert.ok(r2.get("j")?.dropped);
+});
+
+// ------------------------------------------------------------------------------ tuning
+
+test("tuning: jobs.max_running from the tuning payload (nested or dotted), kept for the next start", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ham-tune-"));
+  const tuningFile = path.join(dir, "tuning.json");
+  let release!: () => void;
+  const gate = new Promise<void>((res) => (release = res));
+  const f = fake(async () => {
+    await gate;
+    return "ok";
+  });
+  const many = types(type({ concurrency: 10 }));
+  const r = new Runner(store(), many, f.execute, { tuningFile });
+  assert.deepEqual(r.tuning, { maxRunning: 4, lostReportMaxAgeH: 2 });
+  r.tune({ jobs: { max_running: 1 }, turn: { end: { p: 0.5 } } });
+  r.onFinished(() => true);
+  r.send("news", "one");
+  r.send("news", "two");
+  await tick();
+  assert.equal(f.calls.length, 1);
+  // more room: the waiting one starts at once
+  r.tune({ "jobs.max_running": 2 });
+  await tick();
+  assert.equal(f.calls.length, 2);
+  release();
+  await tick();
+  // kept: a new runner starts with it; a missing key means the default
+  assert.equal(new Runner(store(), many, f.execute, { tuningFile }).tuning.maxRunning, 2);
+  assert.equal(r.tune({}).maxRunning, 4);
+  assert.equal(r.tune({ jobs: { max_running: "x", lost_report_max_age_h: -1 } }).lostReportMaxAgeH, 2);
+});
+
+// ------------------------------------------------------------------------------ trace
+
+test("trace: started and done carry the agent.job fields (job, type, model, queued_ms, run_ms, status, reported)", async () => {
+  const r = new Runner(store(), types(type()), fake(() => "x").execute);
+  const events: any[] = [];
+  r.onEvent((e) => events.push(e));
+  r.onFinished(() => true);
+  const job = r.send("news", "x");
+  await tick();
+  const started = events.find((e) => e.phase === "started");
+  const done = events.find((e) => e.phase === "done");
+  assert.deepEqual(Object.keys(started.record).sort(), ["job", "model", "queued_ms", "reported", "run_ms", "status", "type"]);
+  assert.equal(started.record.status, "running");
+  assert.equal(started.queued_ms, started.record.queued_ms);
+  assert.equal(done.record.job, job.id);
+  assert.equal(done.record.model, "a/one");
+  assert.equal(done.record.status, "done");
+  assert.equal(done.record.reported, false);
+  assert.equal(typeof done.queued_ms, "number");
+  assert.equal(r.record(job.id)?.reported, true);
+  assert.equal(r.record("nope"), undefined);
+  // a job that never started: no run time, the type's first model
+  const rec = jobRecord({ id: "q", type: "news", task: "x", status: "cancelled", created: 100, finished: 350, origin: {} }, type());
+  assert.deepEqual(rec, { job: "q", type: "news", model: "a/one", queued_ms: 250, status: "cancelled", reported: false });
+});
+
+// ------------------------------------------------------------------------------ #14: not twice
+
+test("#14: a job of the same type with nearly the same task on its way is found (queued, running, done but not told)", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((res) => (release = res));
+  const r = new Runner(store(), types(type()), fake(async () => {
+    await gate;
+    return "ok";
+  }).execute);
+  let deliver = false;
+  r.onFinished(() => deliver);
+  r.retryMs = [];
+  const job = r.send("news", "The latest news from Denmark");
+  await tick();
+  assert.equal(r.similar("News", "latest news from Denmark, please")?.id, job.id);
+  assert.equal(r.similar("news", "Pictures of cats on the moon"), undefined);
+  assert.equal(r.similar("nerd", "The latest news from Denmark"), undefined);
+  release();
+  await tick();
+  // done, but its result not yet delivered: still on its way
+  assert.equal(r.similar("news", "latest news Denmark")?.id, job.id);
+  deliver = true;
+  r.onFinished(() => true);
+  await tick();
+  assert.equal(r.similar("news", "latest news Denmark"), undefined);
+  assert.equal(sameTask("turn on the living room lights", "Turn on the lights in the living room"), true);
+  assert.equal(sameTask("turn on the living room lights", "turn off the kitchen lights"), false);
+});
+
+test("the type index of the runner", () => {
+  const r = new Runner(store(), types(type({ name: "lights", index: "switch lights by room" }), type()), fake(() => "x").execute);
+  assert.equal(r.index(), "- lights: switch lights by room\n- news: d");
 });
