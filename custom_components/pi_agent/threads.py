@@ -5,8 +5,15 @@ and a reply to something the assistant said by itself starts yet another. A thre
 follows the thread (`session_key = thread:<id>`), not Home Assistant's id.
 
 - A request in a conversation the thread already had stays in it.
-- A wake word on the same device within `conversation.rewake_continue_s` of its last request continues its thread.
 - A reply within `conversation.notice_reply_s` of a notice spoken on that device continues the notice's thread.
+- A new conversation continues the person's thread when the person is known and it was used within
+  `conversation.rewake_continue_s` (`conversation.notice_reply_s` after one of its notices), on any device: the
+  person is the voice the speech-to-text recognised (`[Name]` in front of the words), else the Home Assistant user.
+- A wake word on the same device within `conversation.rewake_continue_s` continues the device's thread, unless the
+  voice is recognised as someone else than the thread's person. When the voice is not recognised and the thread has
+  a person, it continues on trial: the agent is asked to check (`voice_check`), and the next request decides. That
+  voice recognised as the person, or still not recognised (the agent heard their answer): it stays; recognised as
+  someone else: their own thread or a new one.
 - Otherwise a new thread starts.
 
 The voice device's own trace events (`esphome.conversation_trace`) are followed too: the box's session and turn go
@@ -40,6 +47,11 @@ WHY_NEW = "new"
 WHY_CONVERSATION = "conversation"
 WHY_REWAKE = "rewake"
 WHY_NOTICE = "notice"
+WHY_PERSON = "person"
+WHY_CHECK = "check"
+WHY_OTHER_PERSON = "other_person"
+
+UNKNOWN = "?"
 
 _USE = "use"
 _NOTICE = "notice"
@@ -55,6 +67,20 @@ def new_thread_id(conversation_id: str | None = None) -> str:
     if conversation_id:
         return "t-" + hashlib.sha1(conversation_id.encode()).hexdigest()[:12]
     return "t-" + secrets.token_hex(6)
+
+
+def person_of(text: str | None, user_name: str | None) -> str | None:
+    """Who is talking: the voice label in front of the words (`[Anders] ...`; an unknown voice gives UNKNOWN), else
+    the Home Assistant user's first name; None when nothing tells. Lower case."""
+    words = (text or "").lstrip()
+    if words.startswith("["):
+        label = words[1 : words.find("]")] if "]" in words[:62] else ""
+        label = label.strip().lower()
+        if label:
+            return UNKNOWN if label.startswith("unknown") else label.split()[0]
+    if user_name and user_name.strip():
+        return user_name.strip().split()[0].lower()
+    return None
 
 
 def satellite_key(hass: HomeAssistant, satellite_id: str | None, device_id: str | None) -> str | None:
@@ -82,6 +108,11 @@ class Threads:
         self.conversations: dict[str, dict[str, Any]] = {}
         # satellite key -> {"thread", "at", "how": "use" | "notice"}
         self.satellites: dict[str, dict[str, Any]] = {}
+        # person -> {"thread", "at", "how"}; thread -> its person
+        self.people: dict[str, dict[str, Any]] = {}
+        self.thread_people: dict[str, dict[str, Any]] = {}
+        # thread -> {"expected", "at"}: continued on trial, the next request's voice decides
+        self.checks: dict[str, dict[str, Any]] = {}
         # satellite key -> {"box_session", "turn", "continuation_at", "after_ms"}
         self.boxes: dict[str, dict[str, Any]] = {}
 
@@ -89,10 +120,17 @@ class Threads:
         data = await self._store.async_load() or {}
         self.conversations = dict(data.get("conversations") or {})
         self.satellites = dict(data.get("satellites") or {})
+        self.people = dict(data.get("people") or {})
+        self.thread_people = dict(data.get("thread_people") or {})
         self._prune()
 
     def _data(self) -> dict[str, Any]:
-        return {"conversations": self.conversations, "satellites": self.satellites}
+        return {
+            "conversations": self.conversations,
+            "satellites": self.satellites,
+            "people": self.people,
+            "thread_people": self.thread_people,
+        }
 
     async def async_save(self) -> None:
         """Write now (at unload)."""
@@ -103,7 +141,7 @@ class Threads:
 
     def _prune(self) -> None:
         now = _now()
-        for table in (self.conversations, self.satellites):
+        for table in (self.conversations, self.satellites, self.people, self.thread_people, self.checks):
             for key in [k for k, v in table.items() if now - float(v.get("at", 0)) > KEEP_S]:
                 del table[key]
         if len(self.conversations) > MAX_CONVERSATIONS:
@@ -111,30 +149,65 @@ class Threads:
             for key in oldest[: len(self.conversations) - MAX_CONVERSATIONS]:
                 del self.conversations[key]
 
-    def resolve(self, satellite: str | None, conversation_id: str | None) -> tuple[str, str]:
-        """The thread a request goes to, and why (new, conversation, notice, rewake). Remembers it."""
-        now = _now()
+    def _fresh(self, record: dict[str, Any] | None) -> bool:
+        """Recent enough to continue: rewake_continue_s, or notice_reply_s after a notice"""
+        if not record:
+            return False
+        key = tuning.NOTICE_REPLY_S if record.get("how") == _NOTICE else tuning.REWAKE_CONTINUE_S
+        return _now() - float(record["at"]) <= tuning.seconds(self.hass, key)
+
+    def person_of_thread(self, thread: str) -> str | None:
+        record = self.thread_people.get(thread)
+        return str(record["person"]) if record else None
+
+    def resolve(
+        self, satellite: str | None, conversation_id: str | None, person: str | None = None
+    ) -> tuple[str, str, str | None]:
+        """The thread a request goes to, why (new, conversation, notice, person, rewake, check, other_person), and
+        whose voice to check (the thread's person, when it continues on trial). Remembers it."""
         record = self.satellites.get(satellite) if satellite else None
-        age = now - float(record["at"]) if record else None
         known = self.conversations.get(conversation_id) if conversation_id else None
-        if record and record.get("how") == _NOTICE and age <= tuning.seconds(self.hass, tuning.NOTICE_REPLY_S):
+        mine = self.people.get(person) if person and person != UNKNOWN else None
+        check: str | None = None
+        if record and record.get("how") == _NOTICE and self._fresh(record):
             thread, why = record["thread"], WHY_NOTICE
         elif known:
             thread, why = known["thread"], WHY_CONVERSATION
-        elif record and age <= tuning.seconds(self.hass, tuning.REWAKE_CONTINUE_S):
+        elif mine and self._fresh(mine):
+            thread, why = mine["thread"], WHY_PERSON
+        elif record and self._fresh(record):
             thread, why = record["thread"], WHY_REWAKE
+            owner = self.person_of_thread(thread)
+            if owner and person == UNKNOWN:
+                # not recognised: go on, on trial
+                why, check = WHY_CHECK, owner
+            elif owner and person and person != owner:
+                thread, why = new_thread_id(conversation_id), WHY_OTHER_PERSON
         else:
             thread, why = new_thread_id(conversation_id), WHY_NEW
-        self.touch(satellite, conversation_id, thread)
-        return thread, why
+        pending = self.checks.pop(thread, None)
+        if pending and why == WHY_CONVERSATION and person and person not in (UNKNOWN, pending["expected"]):
+            # the second answer was recognised as someone else: their conversation, not this one
+            other = self.people.get(person)
+            thread = other["thread"] if self._fresh(other) and other["thread"] != pending["thread"] else new_thread_id()
+            why = WHY_OTHER_PERSON
+        if check:
+            self.checks[thread] = {"thread": thread, "expected": check, "at": _now()}
+        self.touch(satellite, conversation_id, thread, None if check or person == UNKNOWN else person)
+        return thread, why, check
 
-    def touch(self, satellite: str | None, conversation_id: str | None, thread: str) -> None:
-        """The thread was used just now (a request, or its answer)."""
+    def touch(self, satellite: str | None, conversation_id: str | None, thread: str, person: str | None = None) -> None:
+        """The thread was used just now (a request, or its answer); by this person, when known."""
         now = _now()
         if satellite:
             self.satellites[satellite] = {"thread": thread, "at": now, "how": _USE}
         if conversation_id:
             self.conversations[conversation_id] = {"thread": thread, "at": now}
+        if person and person != UNKNOWN:
+            self.people[person] = {"thread": thread, "at": now, "how": _USE}
+            self.thread_people[thread] = {"person": person, "at": now}
+        elif (owner := self.person_of_thread(thread)) and self.people.get(owner, {}).get("thread") == thread:
+            self.people[owner]["at"] = now
         self._prune()
         self._save()
 
@@ -143,6 +216,9 @@ class Threads:
         now = _now()
         if satellite:
             self.satellites[satellite] = {"thread": thread, "at": now, "how": _NOTICE}
+        if owner := self.person_of_thread(thread):
+            # the person may answer on another device
+            self.people[owner] = {"thread": thread, "at": now, "how": _NOTICE}
         for conversation_id in conversation_ids:
             if conversation_id:
                 self.conversations[conversation_id] = {"thread": thread, "at": now}

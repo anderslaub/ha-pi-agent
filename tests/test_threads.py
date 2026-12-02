@@ -401,3 +401,53 @@ async def test_threads_survive_a_restart(hass: HomeAssistant, bridge, setup_entr
     clock.now += 30
     await _say(hass, "still there?", satellite_id=SATELLITE)
     assert bridge.turns[-1]["thread"] == thread
+
+
+async def test_person_continues_on_another_device(hass: HomeAssistant, bridge, setup_entry, monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    traces = async_capture_events(hass, "conversation_trace")
+    await _say(hass, "[Anders] turn on the lights", satellite_id=SATELLITE)
+    thread = bridge.turns[-1]["thread"]
+    # 60 s later, the same voice on another device (or the Home Assistant app): the same conversation
+    clock.now += 60
+    await _say(hass, "[Anders] they're still off", satellite_id="assist_satellite.kattio_box_2")
+    assert bridge.turns[-1]["thread"] == thread
+    # someone else on the first box straight after: their own conversation
+    clock.now += 10
+    await _say(hass, "[Maria] what's the weather", satellite_id=SATELLITE)
+    assert bridge.turns[-1]["thread"] != thread
+    whys = [e.data["why"] for e in traces if e.data["type"] == "voice.thread"]
+    assert whys == ["new", "person", "other_person"]
+
+
+async def test_unknown_voice_on_rewake_is_checked_then_decided(
+    hass: HomeAssistant, bridge, setup_entry, monkeypatch
+) -> None:
+    clock = Clock(monkeypatch)
+    await _say(hass, "[Anders] turn on the lights", satellite_id=SATELLITE)
+    thread = bridge.turns[-1]["thread"]
+    # a new wake word, the voice not recognised: the conversation goes on, on trial, with a check
+    clock.now += 30
+    r = await _say(hass, "[unknown voice 3f2a] and the kitchen", satellite_id=SATELLITE)
+    assert bridge.turns[-1]["thread"] == thread
+    assert bridge.turns[-1]["voice_check"] == {"expected": "Anders"}
+    # the answer to "is that still you?" is recognised: it stays, no more checks
+    await _say(hass, "[Anders] yes it's me", r.conversation_id, satellite_id=SATELLITE)
+    assert bridge.turns[-1]["thread"] == thread
+    assert "voice_check" not in bridge.turns[-1]
+
+    # again, and this time the answer is someone else's voice: their own conversation
+    clock.now += 30
+    r = await _say(hass, "[unknown voice 3f2a] hello", satellite_id=SATELLITE)
+    assert bridge.turns[-1]["thread"] == thread
+    await _say(hass, "[Maria] no it's Maria", r.conversation_id, satellite_id=SATELLITE)
+    assert bridge.turns[-1]["thread"] != thread
+
+    # still not recognised the second time: it stays (the agent heard their answer)
+    clock.now += 30
+    await _say(hass, "[Anders] back again", satellite_id=SATELLITE)
+    thread = bridge.turns[-1]["thread"]
+    clock.now += 30
+    r = await _say(hass, "[unknown voice 3f2a] hi", satellite_id=SATELLITE)
+    await _say(hass, "[unknown voice 3f2a] yes", r.conversation_id, satellite_id=SATELLITE)
+    assert bridge.turns[-1]["thread"] == thread

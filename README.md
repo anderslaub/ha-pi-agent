@@ -474,6 +474,7 @@ refreshes stop.
 | `conversationKeepDays` | `PI_BRIDGE_CONVERSATION_KEEP_DAYS` | 30 | Saved conversations (pi's session files) are deleted after this many days without a change; 0 keeps them |
 | `autostart` | `PI_BRIDGE_AUTOSTART` | false | Start with interactive pi |
 | `earlyAnswers` | `PI_BRIDGE_EARLY_ANSWERS` | false | Start answering before the speaker is done (`POST /v1/prepare`; tuning `answer.early`). Leave it off for a model server whose prompt cache suffers from answers thrown away: hybrid models such as Qwen3.5/3.6 on llama.cpp re-read the whole conversation after one |
+| `refuseLocal` | `PI_BRIDGE_REFUSE_LOCAL` | false (on in the Docker setup) | Refuse requests from the bridge's own machine (its loopback and own addresses; `/v1/health` stays open). The assistant's shell commands run there and must never call the bridge themselves; the bridge also takes its token out of the environment those commands inherit. Leave it off when Home Assistant runs on the same machine |
 | – | `HA_TOKEN` | – | Docker: a Home Assistant long-lived access token, for an MCP server entry in pi's `~/.pi/agent/mcp.json` (`"headers": {"Authorization": "Bearer ${HA_TOKEN}"}`), so the token stays out of prompts |
 
 One conversation per person (`personSessions`, `activeSeconds`) is gone (bridge 0.11.0): the session follows the
@@ -531,7 +532,9 @@ All requests need `Authorization: Bearer <token>`.
 - `GET /v1/health` returns `{ok, ready, loading?, bridge_version, pi_version, mode, model, models_available, warning?, cwd, assistant_prompt, sessions, last_event_id, tuning, trace_seq}`.
 - `POST /v1/turn` takes `{text, session_key, thread?, language, conversation_id, device_id, satellite_id, satellite?,
   instructions, budget_s, reset_after_s, cwd, detach_message, busy_message, empty_message?, continuation?,
-  while_speaking?, same_speaker?, box_session?, turn?}`. The session is `session_key`, else `thread:<thread>`.
+  while_speaking?, same_speaker?, box_session?, turn?}`. The session is `session_key`, else `thread:<thread>`, else
+  `conversation:<conversation_id>`; a request with none of the three is refused (400): where a turn comes from is
+  always known. The log and the `agent.turn` trace event carry the client's address (`from`).
   Everything that answers in a session (turns, own turns, wake-ups, early answers) goes one after the other; a request
   while the session works in the background (or stays busy past the budget) is answered as a turn of its own
   afterwards (`done` with `queued` and a `task_id`; its answer comes as `task_done` with `followup: true`).

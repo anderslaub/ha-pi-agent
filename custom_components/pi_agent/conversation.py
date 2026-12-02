@@ -43,7 +43,7 @@ from .satellite import (
     async_set_working,
     media_now,
 )
-from .threads import WHY_NEW, satellite_key
+from .threads import WHY_NEW, person_of, satellite_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,12 +148,17 @@ class PiAgentConversationEntity(
         request: dict[str, Any],
         user_input: conversation.ConversationInput,
         chat_log: conversation.ChatLog,
+        user_name: str | None = None,
     ) -> _Where:
         """Choose the request's thread (threads.py): it decides the agent's session. With the trace ids, and the
         continuation flag when the device said the speaker went on."""
         threads = self.entry.runtime_data.threads
         satellite = satellite_key(self.hass, user_input.satellite_id, user_input.device_id)
-        thread, why = threads.resolve(satellite, chat_log.conversation_id)
+        person = person_of(user_input.text, user_name)
+        thread, why, check = threads.resolve(satellite, chat_log.conversation_id, person)
+        if check:
+            # a new wake word, the voice not recognised: the conversation goes on, and the agent checks who it is
+            request["voice_check"] = {"expected": check.title()}
         where = _Where(thread, satellite, chat_log.conversation_id)
         request["thread"] = thread
         if request["session_key"].startswith("conversation:"):
@@ -180,6 +185,8 @@ class PiAgentConversationEntity(
             conversation_id=chat_log.conversation_id,
             satellite=satellite,
             session=request["session_key"],
+            person=person,
+            voice_check=check,
             **ids,
         )
         while_speaking = threads.take_while_speaking(satellite)
@@ -245,8 +252,9 @@ class PiAgentConversationEntity(
             request = self._build_request(user_input, chat_log)
         except TemplateError as err:
             return _error_result(user_input, chat_log, f"Sorry, I had a problem with my template: {err}")
-        where = self._add_thread(request, user_input, chat_log)
-        if name := await self._user_name(user_input):
+        name = await self._user_name(user_input)
+        where = self._add_thread(request, user_input, chat_log, name)
+        if name:
             # who is writing (or talking in the Home Assistant app): the assistant can't tell from the words
             request["user"] = {"name": name}
 

@@ -39,7 +39,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, InlineExtension } from "@earendil-works/pi-coding-agent";
 import type { Api, ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, Model } from "@earendil-works/pi-ai";
-import type { BridgeConfig } from "./config.ts";
+import { hideSecrets, type BridgeConfig } from "./config.ts";
 import { ensureRouterModel, llamaRouter, routerModelId } from "./llama.ts";
 import { buildAssistantSection, loadAssistantPrompt, withToolsSection } from "./prompt.ts";
 import {
@@ -91,6 +91,7 @@ import {
   speakerKind,
   strangerInConversation,
   unknownSpeakerNote,
+  voiceCheckNote,
   voiceIds,
   VoiceAsker,
   VoiceIndexClient,
@@ -170,7 +171,7 @@ function builtInExtensions(log: Logger): Promise<InlineExtension[]> {
   return builtins;
 }
 
-export const BRIDGE_VERSION = "0.11.0";
+export const BRIDGE_VERSION = "0.11.1";
 
 export interface Logger {
   info(msg: string): void;
@@ -227,6 +228,8 @@ class EventLog {
 // -------------------------------------------------------------------------------------------- sessions
 
 interface TurnRequest {
+  /** set by the server, never by the client: the address the request came from */
+  from?: string;
   /** the session: `thread:<id>` from the voice layer (I4), or `conversation:<id>` / `device:<id>` */
   session_key?: string;
   /** the voice layer's thread (one conversation as the person experiences it); the key when session_key is unset */
@@ -262,6 +265,8 @@ interface TurnRequest {
   same_speaker?: boolean;
   /** said while the assistant was talking (its voice was ducked): what it meant is decided (stop_meaning, I7) */
   while_speaking?: boolean;
+  /** a new wake word continued this person's conversation, but the voice was not recognised: check who it is */
+  voice_check?: { expected?: string };
   /** trace ids from the voice device */
   box_session?: string;
   turn?: number;
@@ -388,6 +393,8 @@ interface Entry {
 /** The bridge's record of one turn (trace.ts agent.turn) */
 interface TurnTrace {
   session: string;
+  /** the address the request came from */
+  from?: string;
   session_id?: string;
   new_session?: boolean;
   thread?: string;
@@ -2236,6 +2243,7 @@ ${text}`;
     const cps = this.tuning.num("answer.speech_cps");
     const tr: TurnTrace = {
       session: key,
+      from: req.from,
       thread: req.thread?.trim() || threadOf(key),
       conversation_id: req.conversation_id,
       satellite: req.satellite ?? req.satellite_id ?? undefined,
@@ -2276,7 +2284,10 @@ ${text}`;
     for (const id of voiceIds(text)) entry.voiceIds.add(id);
     entry.person = personOf(req.user?.name, entry.speaking?.name, entry.person);
     timing.session_ready = timing.now();
-    this.log.info(`${key}: turn${entry.person ? ` (${entry.person})` : ""}${req.continuation ? " (continuation)" : ""}: "${text.slice(0, 100)}"`);
+    this.log.info(
+      `${key}: turn${entry.person ? ` (${entry.person})` : ""}${req.continuation ? " (continuation)" : ""}` +
+        `${req.from ? ` from ${req.from}` : ""}${req.satellite ?? req.satellite_id ? ` on ${req.satellite ?? req.satellite_id}` : ""}: "${text.slice(0, 100)}"`,
+    );
 
     let heard = filtered.text;
 
@@ -2404,9 +2415,15 @@ ${text}`;
         const rest = sameFirstVoice(continued.heard, heard) ? heard.replace(/^\s*\[[^\]\n]{1,60}\]\s*/, "") : heard;
         words = rewound ? `${continued.heard} ${rest}` : rest;
       }
-      const v = await this.voiceText(entry, continued ? words : text, describeMedia(req.media), opening, hint);
+      const expected = req.voice_check?.expected?.trim();
+      // with a voice check, the check is the only question about the voice (no "who are you" note as well)
+      const v = await this.voiceText(entry, continued ? words : text, describeMedia(req.media), expected ? false : opening, hint || !!expected);
       if (v.note) tr.notes.push("unknown-voice");
       let prompt = v.text;
+      if (expected) {
+        prompt = `${voiceCheckNote(expected)} ${prompt}`;
+        tr.notes.push("voice-check");
+      }
       if (continued && !rewound) {
         prompt = `[System: they went on right after: this continues what they said just before ("${continued.heard.slice(-300)}"), as one request.] ${prompt}`;
         tr.notes.push("continuation");
@@ -3000,6 +3017,18 @@ async function readJson(req: http.IncomingMessage): Promise<any> {
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
+/** The client's address, without the IPv4-in-IPv6 prefix */
+function clientAddress(req: http.IncomingMessage): string {
+  return (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+}
+
+/** Whether an address is one of this machine's own (its loopback or any of its interfaces) */
+export function isOwnAddress(address: string, interfaces = os.networkInterfaces()): boolean {
+  if (!address) return false;
+  if (address === "::1" || address.startsWith("127.")) return true;
+  return Object.values(interfaces).some((list) => (list ?? []).some((i) => i.address.replace(/^::ffff:/, "") === address));
+}
+
 export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = consoleLogger): http.Server {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://bridge");
@@ -3009,10 +3038,22 @@ export function createServer(cfg: BridgeConfig, bridge: Bridge, log: Logger = co
     };
     try {
       if (!authorized(req, cfg.token)) return json(401, { error: "unauthorized" });
+      const from = clientAddress(req);
+      if (cfg.refuseLocal && url.pathname !== "/v1/health" && isOwnAddress(from)) {
+        // the assistant's own shell (it runs on this machine) talking to its own bridge: never a person
+        log.info(`refused ${req.method} ${url.pathname} from this machine (${from}): only clients elsewhere may ask`);
+        return json(403, { error: "requests from the bridge's own machine are refused" });
+      }
       if (req.method === "GET" && url.pathname === "/v1/health") return json(200, await bridge.health());
       if (req.method === "POST" && url.pathname === "/v1/turn") {
         const body = await readJson(req);
         if (typeof body.text !== "string" || !body.text.trim()) return json(400, { error: "text is required" });
+        // where a request comes from must always be known: a conversation, a thread or a session
+        if (!str(body.session_key) && !str(body.thread) && !str(body.conversation_id)) {
+          log.info(`refused a turn from ${from} without a conversation, thread or session: "${body.text.slice(0, 60)}"`);
+          return json(400, { error: "conversation_id, thread or session_key is required" });
+        }
+        body.from = from;
         return await bridge.turn(body, res);
       }
       if (req.method === "POST" && url.pathname === "/v1/turn-check") {
@@ -3113,6 +3154,8 @@ export interface RunningBridge {
 
 /** Start the HTTP server. Rejects when the port is taken. */
 export function startBridge(cfg: BridgeConfig, log: Logger = consoleLogger, mode = "headless"): Promise<RunningBridge> {
+  // the assistant's shell commands inherit this process's environment: no bridge token in it
+  hideSecrets();
   const bridge = new Bridge(cfg, log, mode);
   const server = createServer(cfg, bridge, log);
   return new Promise((resolve, reject) => {

@@ -326,3 +326,16 @@ export function learnReport(name: string, outcomes: LearnOutcome[]): string {
   );
   return lines.join(" ");
 }
+
+/**
+ * The note in front of the words when a new wake word continued someone's conversation but the voice was not
+ * recognised: it may be them, or someone else. The next answer's voice decides (the voice layer), so ask briefly.
+ */
+export function voiceCheckNote(expected: string): string {
+  return (
+    `[System: this goes on from your conversation with ${expected} a moment ago, but the voice was not recognised ` +
+    `this time. If it is clearly ${expected} going on, answer, and ask in a few words whether it's still them ` +
+    `(e.g. "is that still you, ${expected}?"); if you can't tell what they want, ask them to say it again. Don't ` +
+    `bring up anything private from the conversation before you know it's them.]`
+  );
+}

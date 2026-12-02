@@ -66,6 +66,9 @@ export interface BridgeConfig {
   /** answers started before the speaker is done (POST /v1/prepare); off for a model server whose cache suffers
    *  from answers thrown away (hybrid models such as Qwen3.5/3.6 on llama.cpp). Tuning key answer.early. */
   earlyAnswers: boolean;
+  /** refuse requests from this machine's own addresses (the assistant's shell runs here: it must never talk to
+   *  its own bridge). On in the Docker setup, where the clients are always elsewhere. */
+  refuseLocal: boolean;
 }
 
 /** What the settings file may contain (all optional) */
@@ -78,6 +81,7 @@ export interface ConfigFile {
   thinking?: string;
   tools?: string[] | string;
   idleMinutes?: number;
+  refuseLocal?: boolean;
   budgetSeconds?: number;
   taskTimeoutMinutes?: number;
   warmup?: boolean;
@@ -130,9 +134,21 @@ function list(v: string[] | string | undefined): string[] | undefined {
   return items.length ? items : undefined;
 }
 
+/** The token from the environment, once taken out of it (hideSecrets) */
+let tokenFromEnv: string | undefined;
+
+/**
+ * Takes the bridge token out of this process's environment, so the assistant's shell commands (which inherit it)
+ * can't read it and call the bridge themselves. loadConfig still finds it.
+ */
+export function hideSecrets(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.PI_BRIDGE_TOKEN) tokenFromEnv = env.PI_BRIDGE_TOKEN;
+  delete env.PI_BRIDGE_TOKEN;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, file = configPath()): BridgeConfig {
   const f = readConfigFile(file);
-  const token = env.PI_BRIDGE_TOKEN || f.token || "";
+  const token = env.PI_BRIDGE_TOKEN || f.token || (env === process.env ? tokenFromEnv : undefined) || "";
   if (token.length < 16) {
     throw new Error(
       `No bridge token. Run /va-bridge setup in pi, or set "token" in ${file} (or PI_BRIDGE_TOKEN) ` +
@@ -171,6 +187,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, file = configPa
     autostart: env.PI_BRIDGE_AUTOSTART ? env.PI_BRIDGE_AUTOSTART === "1" : Boolean(f.autostart),
     // off unless asked for (the tuning contract's answer.early)
     earlyAnswers: env.PI_BRIDGE_EARLY_ANSWERS ? env.PI_BRIDGE_EARLY_ANSWERS !== "0" : f.earlyAnswers === true,
+    refuseLocal: env.PI_BRIDGE_REFUSE_LOCAL ? env.PI_BRIDGE_REFUSE_LOCAL !== "0" : f.refuseLocal === true,
   };
 }
 

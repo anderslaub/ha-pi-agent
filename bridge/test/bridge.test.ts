@@ -346,3 +346,47 @@ test("POST /v1/decide: 404 without a decision model, p or readings with one (I5)
   assert.equal(r.status, 400);
   classify.answers = undefined;
 });
+
+test("a turn must say where it comes from; with refuseLocal the bridge's own machine is refused", async () => {
+  let r = await fetch(`${base}/v1/turn`, { method: "POST", headers: auth, body: JSON.stringify({ text: "turn on the lights" }) });
+  assert.equal(r.status, 400);
+  // the tests' client is on this machine: refused once refuseLocal is on (health stays open)
+  const { isOwnAddress } = await import("../src/server.ts");
+  assert.ok(isOwnAddress("127.0.0.1") && isOwnAddress("::1"));
+  assert.ok(isOwnAddress("172.18.0.2", { eth0: [{ address: "172.18.0.2" } as never] }));
+  assert.ok(!isOwnAddress("10.100.150.100", { eth0: [{ address: "172.18.0.2" } as never] }));
+  const { loadConfig } = await import("../src/config.ts");
+  const cfg = { ...loadConfig({ PI_BRIDGE_TOKEN: "t".repeat(20), PI_BRIDGE_REFUSE_LOCAL: "1" }, "/nonexistent.json") };
+  assert.equal(cfg.refuseLocal, true);
+  const { createServer } = await import("../src/server.ts");
+  const strict = createServer(cfg, bridge, { info() {}, error() {} });
+  await new Promise<void>((ok) => strict.listen(0, "127.0.0.1", ok));
+  const at = `http://127.0.0.1:${(strict.address() as { port: number }).port}`;
+  try {
+    r = await fetch(`${at}/v1/turn`, { method: "POST", headers: auth, body: JSON.stringify({ text: "hi", session_key: "thread:t-self" }) });
+    assert.equal(r.status, 403);
+    r = await fetch(`${at}/v1/health`, { headers: auth });
+    assert.equal(r.status, 200);
+  } finally {
+    strict.closeAllConnections();
+    strict.close();
+  }
+});
+
+test("hideSecrets takes the token out of the environment; loadConfig still finds it", async () => {
+  const { hideSecrets, loadConfig } = await import("../src/config.ts");
+  const had = process.env.PI_BRIDGE_TOKEN;
+  process.env.PI_BRIDGE_TOKEN = "s".repeat(20);
+  hideSecrets();
+  assert.equal(process.env.PI_BRIDGE_TOKEN, undefined);
+  assert.equal(loadConfig(process.env, "/nonexistent.json").token, "s".repeat(20));
+  if (had !== undefined) process.env.PI_BRIDGE_TOKEN = had;
+});
+
+test("a voice check: the agent is asked whether it's still the person, with no 'who are you' note as well", async () => {
+  await turn({ text: "[Anders] VCHECK1 the lights", session_key: "thread:t-vcheck" });
+  await turn({ text: "[unknown voice 77aa] VCHECK2 and the kitchen", session_key: "thread:t-vcheck", voice_check: { expected: "Anders" } });
+  const asked = askedWith("VCHECK2").at(-1)!;
+  assert.match(asked, /is that still you, Anders\?/);
+  assert.doesNotMatch(asked, /ask who is speaking/);
+});

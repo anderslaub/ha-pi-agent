@@ -45,6 +45,9 @@ services:
       PI_BRIDGE_BUDGET_S: ${PI_BRIDGE_BUDGET_S:-15}
       PI_BRIDGE_TASK_TIMEOUT_MIN: ${PI_BRIDGE_TASK_TIMEOUT_MIN:-10}
       PI_BRIDGE_WARMUP: ${PI_BRIDGE_WARMUP:-1}
+      # Refuse requests from inside this container: the assistant's shell runs here and must never talk to its own
+      # bridge (Home Assistant always calls from elsewhere)
+      PI_BRIDGE_REFUSE_LOCAL: ${PI_BRIDGE_REFUSE_LOCAL:-1}
       # Noise filter (README "Noise filter"), optional: with a TypeSafe API key Jev (typesafe/jev-latest) decides;
       # without one (and no PI_BRIDGE_SCREEN_MODEL) nothing is screened
       PI_BRIDGE_SCREEN_MODEL: ${PI_BRIDGE_SCREEN_MODEL:-}
