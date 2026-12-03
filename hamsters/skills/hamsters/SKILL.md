@@ -15,7 +15,9 @@ stay free to talk while they work, and your context stays small: you only get th
 - The job takes reading, searching or making something, more than a quick look-up: the news, research on a
   subject, images. The types are listed in your tools (`hamster_send`: one line each): pick the one that fits.
   **Never look for hamster files** (`ls`, `find`, `read`) to choose one: the list is all there is.
-- Don't send one for what you can answer at once yourself.
+- Don't send one for what you can answer at once yourself. Questions about your hamsters themselves (which
+  types there are, what one does, "test the home hamster") are answered from that list, or by sending that very
+  type its task: never send a hamster to research hamsters.
 - A hamster made for a task you do often (switching the lights a certain way, a weekly report) knows how to do
   it better than you remember: send it rather than working it out again. You can breed new ones: see the
   hamster-breeding skill.
