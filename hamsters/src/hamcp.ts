@@ -145,7 +145,9 @@ const UNREACHABLE = new Set(["unavailable", "unknown"]);
 
 /** The states of entities as {id: state}, through ha_get_state */
 async function states(server: McpServer, ids: string[], signal?: AbortSignal): Promise<Record<string, string>> {
-  const out = await mcpCall(server, "ha_get_state", { entity_id: ids, fields: ["state"] }, signal);
+  const raw = await mcpCall(server, "ha_get_state", { entity_id: ids, fields: ["state"] }, signal);
+  // ha-mcp answers {data: {states: {id: {state}}}}
+  const out = raw?.data ?? raw;
   const got: Record<string, string> = {};
   if (ids.length === 1 && out?.state !== undefined) got[ids[0]] = String(out.state?.state ?? out.state);
   for (const [id, s] of Object.entries<any>(out?.states ?? {})) got[id] = String(s?.state ?? s);
@@ -225,9 +227,10 @@ export function homeTools(mcpFile: string, indexFile: string, env: NodeJS.Proces
     async execute(_id: string, p: { entity_ids: string[] }, signal?: AbortSignal) {
       const ids = [...new Set(p.entity_ids.map((i) => i.trim()).filter(Boolean))];
       if (!ids.length) return text("No entities given.");
-      const out = await mcpCall(server(), "ha_get_state", { entity_id: ids, fields: ["state", "attributes"], attribute_keys: ["unit_of_measurement", "friendly_name"] }, signal);
+      const raw = await mcpCall(server(), "ha_get_state", { entity_id: ids, fields: ["state", "attributes"], attribute_keys: ["unit_of_measurement", "friendly_name"] }, signal);
+      const out = raw?.data ?? raw;
       const records: [string, any][] =
-        ids.length === 1 && !out?.states ? [[ids[0], out?.data ?? out]] : Object.entries<any>(out?.states ?? {});
+        ids.length === 1 && !out?.states ? [[ids[0], out]] : Object.entries<any>(out?.states ?? {});
       if (!records.length) return text(`No state for ${ids.join(", ")}.`);
       return text(
         records

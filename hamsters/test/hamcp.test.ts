@@ -18,7 +18,7 @@ async function fakeMcp(states: Record<string, string>) {
     if (params.name === "ha_eval_template")
       out = { success: true, result: [["light.sofa", "Sofa lamp", "Ellie office", ""], ["light.hall", "Hall", "", ""], ["sensor.temp", "Office temperature", "Ellie office", "°C"]] };
     if (params.name === "ha_call_service") out = { success: true };
-    if (params.name === "ha_get_state") out = { states: Object.fromEntries(params.arguments.entity_id.map((i: string) => [i, { state: states[i] ?? "on", attributes: { unit_of_measurement: i.startsWith("sensor") ? "°C" : undefined } }])) };
+    if (params.name === "ha_get_state") out = { data: { success: true, states: Object.fromEntries(params.arguments.entity_id.map((i: string) => [i, { state: states[i] ?? "on", attributes: { unit_of_measurement: i.startsWith("sensor") ? "°C" : undefined } }])) } };
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(out) }] } })}\n\n`);
   });
