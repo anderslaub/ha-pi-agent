@@ -43,6 +43,6 @@ it themselves. A home request is one call, at most one search and one call. Neve
 
 ## Hamsters for the home
 
-A hamster type for the home (`lights`, for one) does the same in the background. For one room or one device, do
+A hamster type for the home (`home`, for one) does the same in the background. For one room or one device, do
 it yourself: that is faster. Send the hamster for a longer sequence (several rooms one after another, a routine)
 or when the person is not waiting for it. Never send it and also do it yourself.

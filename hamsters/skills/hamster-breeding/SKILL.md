@@ -74,6 +74,9 @@ task is known already. Without `report` you get `[Hamster <name>, job <id>: done
 - `ha_entities`, `ha_call`: Home Assistant, the fast way: one search (by room, name or id, with states and
   areas) and one service call on all the entities found, which returns their states after it. For hamsters
   that switch or set things in the home (lights, covers, scenes). No shell, no files.
+- `home_index`, `home_control`, `home_read`: Home Assistant through its MCP server, with the areas and their
+  lights, switches and sensors from a list kept for a day. Don't breed a type for the house: the `home` type does
+  lights, switches and readings; send it.
 - `mcp`: the MCP servers (Home Assistant among them), through `codemode` scripts (`tools.mcp__<server>__<tool>`)
   and `tool_search`. Slower: for hamsters that need more of the home than a search and a call.
 

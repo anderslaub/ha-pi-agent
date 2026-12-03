@@ -18,6 +18,7 @@ import { hamsterRuntime, MCP_TOOL, piExecute } from "./session.ts";
 import type { HamsterTool } from "./session.ts";
 import { loadTypes, typeIndex } from "./types.ts";
 import { hassTools, MCP_FILE } from "./hass.ts";
+import { homeTools } from "./hamcp.ts";
 import { markSeen } from "./seen.ts";
 import { WEB_TOOLS } from "./web.ts";
 
@@ -26,6 +27,8 @@ export type { Job } from "./jobs.ts";
 export type { HamsterEvent, StartedEvent, StepEvent, DoneEvent, Step } from "./trace.ts";
 
 const HASS = hassTools(MCP_FILE(getAgentDir()));
+// Home Assistant through its MCP server, with the areas and entities kept in a file for a day
+const HOME = homeTools(MCP_FILE(getAgentDir()), path.join(getAgentDir(), "hamster-cache", "home-index.json"));
 
 /** Tools hamster types can name besides pi's built-in ones (read, bash, ...) and "mcp" */
 const HAMSTER_TOOLS = new Map<string, HamsterTool>([
@@ -33,6 +36,9 @@ const HAMSTER_TOOLS = new Map<string, HamsterTool>([
   ["make_image", (c) => imageTool(c.models, c.type.imageModels, c.folder) as never],
   [HASS.entities.name, HASS.entities],
   ["ha_call", () => HASS.call()],
+  [HOME.index.name, HOME.index],
+  ["home_control", () => HOME.control()],
+  [HOME.read.name, HOME.read],
 ]);
 const TOOL_NOTES: Record<string, string> = {
   ollama_web_search: "search the web (needs OLLAMA_API_KEY)",
@@ -40,6 +46,9 @@ const TOOL_NOTES: Record<string, string> = {
   make_image: "make images with the type's image_models, saved in its folder",
   ha_entities: "find Home Assistant entities by name, id or area, with their state (HA_URL + HA_TOKEN, or HA's MCP server in mcp.json)",
   ha_call: "one Home Assistant service call on entities (the same call twice in a job is refused)",
+  home_index: "the home's areas with their lights, switches and sensors, kept for a day (Home Assistant's MCP server)",
+  home_control: "one Home Assistant service call through its MCP server; names unreachable entities",
+  home_read: "the state of sensors or other entities through Home Assistant's MCP server",
   read: "read files",
   write: "write files",
   edit: "edit files",

@@ -51,7 +51,13 @@ You are a news researcher ...   (the hamster's whole system prompt)
     makes one service call on all of them and returns the states after it. The same call twice in one job is
     refused (no switching "to be sure"). Home Assistant is `HA_URL` + `HA_TOKEN`, or else the Home Assistant MCP
     server in pi's `mcp.json` (a server whose url ends in `/api/mcp`, with its `Authorization` header). For types
-    like `lights`: a search and a call, no shell, no files.
+    like a quick switch: a search and a call, no shell, no files.
+  - `home_index(kind?, query?, refresh?)`, `home_control(service, entity_ids, data?)`, `home_read(entity_ids)`:
+    Home Assistant through its MCP server in pi's `mcp.json` (`HA_MCP_SERVER`: its name, else the server whose
+    name or description says Home Assistant; tools used: `ha_eval_template`, `ha_call_service`, `ha_get_state`).
+    `home_index` lists the areas with their lights, switches and sensors from `~/.pi/agent/hamster-cache/
+    home-index.json`, built again with one template render when it is older than `HOME_INDEX_MAX_AGE_H` (24) hours,
+    missing, or asked for (`refresh`). `home_control` names the entities that are unreachable afterwards.
   - `mcp`: the MCP servers in pi's `mcp.json` (Home Assistant's, for one), reached through pi's `codemode` and
     `tool_search`. Slower: prefer the `ha_*` tools for a single-purpose type.
 - **image_models**: image models for `make_image`, as `provider/model`. pi has OpenRouter's built in
@@ -80,12 +86,13 @@ You are a news researcher ...   (the hamster's whole system prompt)
 - The hamster gets the date and time, its folder, and is told it works alone (it can't ask) and that its final
   message is its result, in the form `result` gives.
 
-Examples in [examples/](examples): `lights` (a fast single-purpose type: a small model, `ha_entities` + `ha_call`,
-four turns, a minute at most), `news` (headlines), `nerd` (researches a subject from several sources, writes
+Examples in [examples/](examples): `home` (lights, switches and sensor readings through Home Assistant's MCP
+server: a small model, `home_index` + `home_control` + `home_read`, five turns, a minute at most; it matches
+"office" to the area "Ellie office" itself), `news` (headlines), `nerd` (researches a subject from several sources, writes
 `report.md`, returns a TLDR with links), `artist` (images with `make_image`).
 
 **Fast types.** A type for one small thing (lights, a scene, a reminder) is fast when it has a small model, only
-the tools it needs (`ha_entities` + `ha_call`: no shell, no file tools, no `mcp`), a low `max_turns` and
+the tools it needs (`home_index` + `home_control`, or `ha_entities` + `ha_call`: no shell, no file tools, no `mcp`), a low `max_turns` and
 `timeout_minutes`, and a prompt that says "one search, one call, done".
 
 ## Tools for the assistant

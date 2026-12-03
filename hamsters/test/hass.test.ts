@@ -135,13 +135,13 @@ test("without Home Assistant set up, the tools say so; a wrong token gives HA's 
   }
 });
 
-test("the lights example: a small model, the two Home Assistant tools, no shell or files, result only", () => {
-  const file = path.join(import.meta.dirname, "..", "examples", "lights.example.md");
+test("the home example: a small model, the three MCP home tools, no shell or files, result only", () => {
+  const file = path.join(import.meta.dirname, "..", "examples", "home.example.md");
   const t = parseType(file, fs.readFileSync(file, "utf8"));
   if (typeof t === "string") throw new Error(t);
-  assert.equal(t.name, "lights");
-  assert.deepEqual(t.tools, ["ha_entities", "ha_call"]);
-  assert.ok(t.maxTurns <= 4);
+  assert.equal(t.name, "home");
+  assert.deepEqual(t.tools, ["home_index", "home_control", "home_read"]);
+  assert.ok(t.maxTurns <= 5);
   assert.ok(t.timeoutMinutes <= 1);
   assert.ok(t.index.length <= 60);
   assert.equal(t.report, "");

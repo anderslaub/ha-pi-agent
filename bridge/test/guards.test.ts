@@ -58,3 +58,14 @@ test("the waiting note is not part of what the user said (history, summaries)", 
   const note = waitingNote([{ id: "a1", type: "news", status: "running", task: "x [y]", created: 0, origin: { sessionId: "s" } }], [], { key: "k", sessionId: "s" }, 5000);
   assert.equal(stripContext(`[Time: 10:30] ${note} [Anders] Hi there`), "[Anders] Hi there");
 });
+
+test("the shell tool keeps pi's implementation and says to ask first, for every task", async () => {
+  const { guardedShell } = await import("../src/guards.ts");
+  const run = async () => "ran";
+  const t = guardedShell({ name: "bash", description: "Execute a bash command.", execute: run } as any);
+  assert.equal(t.name, "bash");
+  assert.equal((t as any).execute, run);
+  assert.match(t.description, /first ask them whether you may use the shell for this specific task/);
+  assert.match(t.description, /Ask again for every new task/);
+  assert.match(t.description, /Execute a bash command\.$/);
+});

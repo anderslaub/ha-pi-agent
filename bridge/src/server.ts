@@ -30,6 +30,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
   createAgentSessionFromServices,
   createAgentSessionServices,
+  createBashToolDefinition,
   getAgentDir,
   ModelRuntime,
   resolveCliModel,
@@ -78,7 +79,7 @@ import type { RunPromptRequest } from "./runprompt.ts";
 import type { Wakeup } from "./wakeups.ts";
 import { TurnTiming, timingLine } from "./timing.ts";
 import { hamsterLogLine, isDetail } from "./hamstertrace.ts";
-import { memoryGuard, shouldDetach, waitingNote } from "./guards.ts";
+import { guardedShell, memoryGuard, shouldDetach, waitingNote } from "./guards.ts";
 import type { HamsterTraceEvent } from "./hamstertrace.ts";
 import { Gate, sameRequest } from "./speculation.ts";
 import type { VoicePart } from "./voices.ts";
@@ -869,6 +870,12 @@ export class Bridge {
                 systemPrompt: withToolsSection(event.systemPrompt, event.systemPromptOptions),
               }));
             },
+          },
+          {
+            // pi's own shell, with the assistant's rule in what it reads about it: ask first, every time
+            name: "va-bridge-shell",
+            hidden: true,
+            factory: (pi: any) => pi.registerTool(guardedShell(createBashToolDefinition(cwd))),
           },
           ...(this.cfg.wakeups
             ? [{ name: "va-bridge-wakeups", hidden: true, factory: (pi: any) => this.registerWakeupTools(pi, holder) }]

@@ -119,3 +119,25 @@ export function waitingNote(jobs: WaitingJob[], tasks: WaitingTask[], session: W
   if (!parts.length) return "";
   return `[Waiting for: ${parts.join("; ")}. These are on their way: you are told when each is done, so don't do them again or wait for them.]`;
 }
+
+/** What the assistant reads about the shell: a last resort it asks for, never a first choice */
+export const SHELL_DESCRIPTION =
+  "Run a shell command on the assistant's server. NOT for the house: lights, switches, sensors and everything in " +
+  "Home Assistant go through the Home Assistant tools (or a hamster), never the shell, curl or Home Assistant's API. " +
+  "Never use this tool unless the person explicitly asked you to use the shell for this task. Otherwise, first ask " +
+  "them whether you may use the shell for this specific task, say in a few words what for, and wait for their yes. " +
+  "Ask again for every new task: a yes covers only the task it was given for. Never use it to look for tokens, " +
+  "passwords or settings files, or to call the assistant's own bridge.";
+
+/** pi's shell tool with the assistant's description (the same name replaces the built-in one) */
+export function guardedShell<T extends { description: string; promptSnippet?: string; promptGuidelines?: string[] }>(tool: T): T {
+  return {
+    ...tool,
+    description: `${SHELL_DESCRIPTION} ${tool.description}`,
+    promptSnippet: "Run a shell command, only after the person said yes to it for this task",
+    promptGuidelines: [
+      "Use bash only when the person explicitly asked for the shell, or said yes when you asked for this task; ask again for every new task.",
+      "Never use bash for the house (lights, sensors, Home Assistant): use the Home Assistant tools or a hamster.",
+    ],
+  };
+}
