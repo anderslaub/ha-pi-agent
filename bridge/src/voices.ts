@@ -182,9 +182,10 @@ export function unknownSpeakerNote(
     // another microphone): ask, and the voice is learned
     return (
       `[System: this conversation was just started with you (the wake word or the talk button) in a voice you do ` +
-      `not know by name (unknown voice ${id}), so it was said to you. Before anything else, ask who is speaking, in ` +
-      `a few words. When they tell you, remember it with voice_learn (voice "${id}"), then do what they asked. If ` +
-      `they are a guest or would rather not say, just carry on.]`
+      `not know by name (unknown voice ${id}), so it was said to you. Do not assume or guess who it is, also not ` +
+      `from your notes or memory. Your whole reply is one short question: who is speaking? Do not answer or do what ` +
+      `they asked yet. When they tell you their name, remember it with voice_learn (voice "${id}") and then do what ` +
+      `they asked. Only if they are a guest or would rather not say, carry on without a name.]`
     );
   }
   const decision: AskDecision = typeof d === "boolean" ? { ask: d } : d;
@@ -213,6 +214,27 @@ export function unknownSpeakerNote(
   return (
     `[System: unknown voice ${id}.${heard}${askedNote}${media}${notForYou} Do not ask who it is again. If they tell you ` +
     `who they are, remember it with voice_learn (voice "${id}").]`
+  );
+}
+
+/** The note when a conversation opens with too little speech to tell voices apart (no name, no id yet) */
+export const UNIDENTIFIED_OPENING_NOTE =
+  "[System: this conversation was just started with you, and who spoke could not be told from so little speech. Do " +
+  "not assume or guess who it is, also not from your notes or memory. Your whole reply is one short question: who is " +
+  "speaking? Ask them to answer in a full sentence, so their voice can be recognised. Do not answer or do what they " +
+  "asked until you know. Their answer carries a voice id: remember it with voice_learn, then do what they asked.]";
+
+/** How many replies after asking for a name still get the reminder (then it is let be) */
+export const NAME_TRIES = 3;
+
+/** The note on what an asked, still unnamed voice says next */
+export function awaitingNameNote(id: string): string {
+  const learn = id ? `voice_learn (voice "${id}")` : "voice_learn with the voice id from their label";
+  return (
+    "[System: you asked who is speaking and this voice has not been remembered yet. These words are probably the " +
+    `answer. If they give a name, first call ${learn}, then do what they asked before. If you cannot make out a ` +
+    "name, ask for it again in one short question and do nothing else. Never make up or assume a name. Only if they " +
+    "decline or say they are a guest, carry on without one.]"
   );
 }
 

@@ -92,6 +92,9 @@ import {
   speakerKind,
   strangerInConversation,
   unknownSpeakerNote,
+  UNIDENTIFIED_OPENING_NOTE,
+  awaitingNameNote,
+  NAME_TRIES,
   voiceCheckNote,
   voiceIds,
   VoiceAsker,
@@ -384,6 +387,8 @@ interface Entry {
   voiceIds: Set<string>;
   /** unknown voice ids that spoke as the conversation's speaker (no stranger note for them) */
   speakers: Set<string>;
+  /** an unknown speaker was asked who they are and has not been named yet ("" = no voice id yet) */
+  awaitingName?: { id: string; tries: number };
   /** the answer before was cut off: a note for the next prompt */
   cutOff?: CutOff;
   lastTurn?: LastTurn;
@@ -1718,6 +1723,7 @@ ${text}`;
           try {
             const r = await voices.learn(id, name);
             outcomes.push({ voice: id, ok: true, name: r.name });
+            if (holder.entry) holder.entry.awaitingName = undefined;
             this.log.info(`voice ${id} is now ${r.name}`);
           } catch (err) {
             const msg = (err as Error).message;
@@ -1889,11 +1895,24 @@ ${text}`;
       this.log.info(`${entry.key}: left out ${f.dropped.length} stretch(es) by other unknown voices: ${f.dropped.map((d) => `"${d.text.slice(0, 60)}"`).join(", ")}`);
     }
     const id = f.speaker?.id;
+    // asked who they are and not named yet: what they say now is probably the answer
+    const waiting = entry.awaitingName;
+    if (waiting && this.voices && f.speaker && !f.speaker.name && (!id || !waiting.id || id === waiting.id || hint)) {
+      if (++waiting.tries >= NAME_TRIES) entry.awaitingName = undefined;
+      return { text: `${awaitingNameNote(id ?? waiting.id)} ${f.text}`, note: true };
+    }
     if (id && this.voices) {
-      // the conversation's own speaker (it opened it, or the turn service says so): no note, nothing to ask again
-      if (entry.speakers.has(id) || (!opening && hint)) return { text: f.text, note: false };
+      // later in the conversation, its own speaker (it opened it, or the turn service says so): no note, nothing to
+      // ask again. The opening itself is when to ask (the opener is already in speakers by now)
+      if (!opening && (entry.speakers.has(id) || hint)) return { text: f.text, note: false };
       const decision = await this.asker!.decide(id, Date.now(), opening);
+      if (decision.ask) entry.awaitingName = { id, tries: 0 };
       return { text: `${unknownSpeakerNote(id, decision, Date.now(), playing, opening)} ${f.text}`, note: true };
+    }
+    // never a guess: a voice that has neither a name nor an id yet is asked for when it opens the conversation
+    if (!id && opening && this.voices && f.speaker?.unknown) {
+      entry.awaitingName = { id: "", tries: 0 };
+      return { text: `${UNIDENTIFIED_OPENING_NOTE} ${f.text}`, note: true };
     }
     return { text: f.text, note: false };
   }
@@ -2802,6 +2821,12 @@ ${text}`;
     // a voice it knows by name talks to it (the classifier is for the TV, the radio, unknown voices)
     if (input.voice === "known") {
       this.log.info("noise screening: a known voice, let through");
+      return { verdict: "talk" };
+    }
+    // The first words after a wake word, in a voice it does not know, with nothing playing that could have woken it:
+    // let through, so the assistant asks who is speaking (unknownSpeakerNote) instead of staying silent
+    if (input.stage === "first" && input.voice === "unknown" && !input.media?.length) {
+      this.log.info("noise screening: an unknown voice and nothing playing, let through to ask who it is");
       return { verdict: "talk" };
     }
     const modelRuntime = await this.runtime();

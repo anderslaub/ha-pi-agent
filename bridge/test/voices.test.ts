@@ -87,7 +87,9 @@ test("an unknown voice that opened the conversation is asked who it is, also whe
   const again = await asker.decide("3f2a", 2000, true);
   assert.equal(again.ask, true);
   const note = unknownSpeakerNote("3f2a", again, 2000, "TCL TV is on.", true);
-  assert.match(note, /ask who is speaking/);
+  assert.match(note, /one short question: who is speaking\?/);
+  assert.match(note, /Do not answer or do what they asked yet/);
+  assert.match(note, /Do not assume or guess/);
   assert.match(note, /voice_learn \(voice "3f2a"\)/);
   assert.doesNotMatch(note, /not_for_me|TV/);
 });
@@ -127,4 +129,10 @@ test("voice_learn: several ids at once, and a report of exactly what was remembe
   assert.match(mixed, /Not remembered: voice 9999 \(not heard in this conversation\)/);
   assert.match(mixed, /never say more was remembered/);
   assert.match(learnReport("Anders", [{ voice: "9999", ok: false, why: "x" }]), /never say that you remembered/);
+});
+
+test("the reply to who-is-speaking is to be remembered, or asked again", async () => {
+  const { awaitingNameNote } = await import("../src/voices.ts");
+  assert.match(awaitingNameNote("3f2a"), /voice_learn \(voice "3f2a"\).*ask for it again/);
+  assert.match(awaitingNameNote(""), /voice id from their label/);
 });
