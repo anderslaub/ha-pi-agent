@@ -396,6 +396,14 @@ interface Entry {
   lastAnswer?: { text: string; firstTextAt?: number };
 }
 
+/**
+ * pi-memory stamps its section with the second the session started. That made every new conversation's prompt differ
+ * there, so the model server read the rest again (about 4 s before the first word). The time is left out.
+ */
+export function stableMemoryStamp(prompt: string): string {
+  return prompt.replace(/\(Snapshot session_start at [\d-]+ [\d:]+\./, "(Snapshot from the start of this conversation.");
+}
+
 /** The bridge's record of one turn (trace.ts agent.turn) */
 interface TurnTrace {
   session: string;
@@ -872,7 +880,7 @@ export class Bridge {
             hidden: true,
             factory: (pi) => {
               pi.on("before_agent_start", (event) => ({
-                systemPrompt: withToolsSection(event.systemPrompt, event.systemPromptOptions),
+                systemPrompt: stableMemoryStamp(withToolsSection(event.systemPrompt, event.systemPromptOptions)),
               }));
             },
           },

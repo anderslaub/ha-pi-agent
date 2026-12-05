@@ -390,3 +390,11 @@ test("a voice check: the agent is asked whether it's still the person, with no '
   assert.match(asked, /is that still you, Anders\?/);
   assert.doesNotMatch(asked, /ask who is speaking/);
 });
+
+test("the memory section carries no clock time (every new conversation would re-read the prompt)", async () => {
+  const { stableMemoryStamp } = await import("../src/server.ts");
+  const a = stableMemoryStamp("x\n(Snapshot session_start at 2026-12-04 00:57:21. Use memory_read.)");
+  const b = stableMemoryStamp("x\n(Snapshot session_start at 2026-12-04 01:02:03. Use memory_read.)");
+  assert.equal(a, b);
+  assert.match(a, /Use memory_read/);
+});
